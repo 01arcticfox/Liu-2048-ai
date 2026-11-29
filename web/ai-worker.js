@@ -33,6 +33,9 @@ self.onmessage = async (e) => {
       // Table size comes from the pool, which sizes it to the device.
       if (msg.ttBits) core.setTTBits(msg.ttBits);
       if (msg.hiMerge) core.setHiMerge(msg.hiMerge[0], msg.hiMerge[1]);
+      // How many plies from the leaf keep the 4-spawn child. See engine.js:
+      // dropping it at the last expansion layer is the cheapest way to buy a ply.
+      if (msg.prune && core.setPruneDepth) core.setPruneDepth(msg.prune);
       core.clearTT();
       self.postMessage({ type: 'ready' });
     } catch (err) {

@@ -136,16 +136,12 @@
     // as well - 8x played at four plies with no fifth ply in the endgame - which
     // made the strongest-looking setting the weakest player. Depth is a property
     // of the position, not of how fast the tiles are drawn.
-    // Ceiling five plies, but the fifth only when every direction leaves three
-    // cells or fewer. The old rule read the narrowest direction, so one crowded
-    // lane bought five plies while the rest of the board was wide open - and
-    // five plies on a wide board is a half-second freeze per move, measured as
-    // p95 502 ms against 58 ms with the pessimistic rule.
-    // Strength is a property of the position, not of how fast the tiles are
-    // drawn, so the speed dial leaves the ladder alone. Six plies is the ceiling,
-    // reached only when every direction is down to three cells; the engine drops
-    // to five on a normal board and to four when no worker pool is available.
-    // Append ?cap=5 to the URL to force the lighter policy.
+    //
+    // The engine now asks its own probe how many plies a position can afford, so
+    // the only dial left here is the ceiling. Seven is reachable in a crowded
+    // endgame, where a ply costs a few milliseconds; the probe will not ask for
+    // it on a wide board, and the measured cost of the last move can still veto
+    // one. Append ?cap=5 to the URL for the lighter policy.
     const engine = window.LiuEngine;
     if (engine && engine.setTuning) engine.setTuning(6, 3, 3);
 

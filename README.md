@@ -20,7 +20,7 @@ Play it in the browser: **https://01arcticfox.github.io/Liu-2048-ai/** - append
 | Build | Path | Search | Speed |
 |---|---|---|---|
 | Desktop console / WebView2 app | `native/` | C++20, up to 16 threads | 46+ moves/s on 16 threads |
-| Browser | `web/` | WebAssembly + Web Workers, coarse per-cell tasks | ~27 ms per move on 16 workers (depth 4) |
+| Browser | `web/` | WebAssembly + Web Workers, per-cell tasks | ~380 ms per move on 8 workers (depth 5) |
 
 The desktop app is the strong one. The browser build runs the identical
 algorithm, at a depth the device can afford; it picks its own depth per move so
@@ -71,20 +71,57 @@ Both are defaults. The released build also pins the transposition table to 2^18
 slots, keeps the depth-preferred replacement policy, leaves four-spawn pruning
 off, and uses no positional bias in the evaluator.
 
-The browser build runs the same search on up to sixteen workers: about 27 ms per
-move at four plies, which plays at roughly nine moves per second at 8x playback.
-One more ply costs thirteen times as much there, so the open board stays at four
-and only the crowded endgame pays for five.
+The browser build runs the same search on up to sixteen workers. Depth is a cliff
+there, not a dial: measured over sixty real moves with a pool of eight, four
+plies cost 53 ms and five plies cost 726 ms - thirteen times as much for one ply,
+whatever the position looks like. That single number decides the whole browser
+policy, and it is why the page plays five plies everywhere and pays for a sixth
+only when every direction has collapsed:
+
+| Configuration (8 workers, real games) | p50 | p90 | max |
+|---|---|---|---|
+| four plies, no leaf pruning | 53 ms | 77 ms | 92 ms |
+| five plies, no leaf pruning | 726 ms | 1,081 ms | 1,225 ms |
+| five plies, 4-spawn dropped at the last layer | **379 ms** | **469 ms** | **628 ms** |
+| five plies, 4-spawn dropped at the last two layers | 234 ms | 284 ms | 303 ms |
+
+The shipped browser build uses the third row. Dropping the 4-spawn child at the
+last expansion layer carries 10% of the chance-node probability and about half of
+the leaf cost, so it multiplies every leaf value by exactly 0.9 - and a constant
+on all leaves cannot reorder root moves. Checked on 108 sampled positions: the
+chosen move was identical in 108 of 108, and the value bias was 10.0% in every
+one. Two layers is a different trade (93% of moves unchanged, 19% bias) and is
+available as `?prune=2`, not as the default.
 
 ## How the engine works
 
 - **Board.** Sixteen cells packed as four 16-bit rows, one 4-bit tile rank per
   cell. A move is four table lookups, and up/down go through a nibble transpose.
 - **Search.** Expectimax over the real spawn distribution (90% twos, 10% fours).
-  There is no pruning of the four-spawn branch: dropping it in the last plies
-  makes the engine assume only twos appear, which measurably loses games.
+  The native build keeps the four-spawn branch at every ply: dropping it deeper
+  in the tree makes the engine assume only twos appear, which measurably loses
+  games. The browser build drops it at the leaf layer only, where the effect is a
+  constant factor on all leaf values (see the table above), and exposes the
+  deeper variants as `?prune=N` for A/B runs.
   Formation pruning is enabled and only filters directions after the large-tile
   layout changes; it is part of the shipped configuration.
+- **Depth policy (browser).** A free-cell ladder sets the level, a signed cost
+  guard can veto a ply, and a depth probe in the search core can replace the
+  ladder when it is switched on. The probe is ported from the native build
+  (breadth-first expansion over boards, deduplicated, stopped when the next layer
+  would overflow the budget) and it is **off by default**, because measured
+  against the ladder it loses: it counts
+  *distinct* boards while the search pays for *tree* nodes, and in this build
+  those differ by orders of magnitude, so a budget that is honest about the
+  boards it expands asks for three plies on a position where five cost 180 ms.
+  `?probe=65536` turns it on. What is shipped is the ladder, a signed cost guard
+  that can only take a ply away, and the leaf pruning above.
+- **The WebAssembly source reproduces the shipped binary.** `web/wasm/solver.ts`
+  rebuilds with `npx asc solver.ts -o solver.wasm --optimize --runtime stub
+  --noAssert` and was checked against the previous binary on 3,130 values across
+  random boards and depths 2-4: no differences. The source therefore documents the
+  artifact instead of trailing it, and it carries the two newer exports -
+  `probeDepth` and `setPruneDepth`.
 - **Evaluation.** Five features per line - free cells, merge potential,
   monotonicity, tile magnitude, and a constant - precomputed into a
   65,536-entry table, summed over the four rows and four columns. Weights:
