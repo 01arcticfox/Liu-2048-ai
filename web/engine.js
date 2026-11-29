@@ -11,7 +11,7 @@
 
 (function (global) {
   const MAX_WORKERS = 16;
-  const VERSION = '13';
+  const VERSION = '14';
   const FORM_W = 0, FORM_T = 9;     // original evaluator; 300,9 re-enables the A/B candidate
   const query = typeof location !== 'undefined' ? new URLSearchParams(location.search) : new URLSearchParams();
 
@@ -35,18 +35,27 @@
   // four plies, and the ladder below spends the extra plies only where the
   // branch factor has collapsed far enough to make them affordable.
   //
-  // That is also where the game is decided: 32768 is won or lost with four to
-  // six cells free, not on an open board. Grading the endgame instead of
-  // applying a single threshold is what makes this build the strong one.
+  // The gate reads the *widest* legal direction, not the narrowest. A single
+  // crowded lane next to a wide-open board must not buy a ply: the search still
+  // pays the open board's branching factor, and that mistake measured p95 502 ms
+  // against 58 ms once it was corrected.
   let depth = 4;
   const DEPTH_MIN = 3;
   const DEPTH_MAX = 7;
 
-  // Depth ladder, keyed on the number of empty cells left by the quietest
-  // direction. Each rung is roughly the same wall-clock cost as the one below.
-  let depthCap = 6;       // ceiling; the ladder never asks for more than this
-  let endgameFree = 5;    // <= this many free cells earns the five-ply rung
-  let deepFree = 3;       // <= this many free cells earns the six-ply rung
+  let depthCap = 5;       // ceiling; a sixth ply only when explicitly asked for
+  let endgameFree = 3;    // every direction leaves <= this many cells -> five plies
+  let deepFree = 0;       // ... and <= this many -> six plies (0 disables the rung)
+
+  // Cost guard. A position can look affordable and still overrun - a long game
+  // fills the table with entries for other boards, and the first search after a
+  // shift has nothing cached. So the measured cost of the previous move is
+  // allowed one vote: overrun by a wide margin and the next move drops a ply,
+  // run comfortably under budget for a while and it is bought back. Without
+  // this a mid-game board can settle at six plies and stop moving altogether.
+  let costGuard = 0;
+  const SLOW_MS = 700;
+  const FAST_MS = 220;
 
   const qCapRaw = query.get('cap');
   const qFreeRaw = query.get('endfree');
@@ -281,22 +290,29 @@
 
     const ms = performance.now() - t0;
 
-    // Depth for the next move: five plies only when the board is crowded enough
-    // that five is affordable. Derived from the position, not from the previous
-    // move's clock - a table hit can make a deep search look cheap, and a
-    // time-driven controller then oscillates between two depths every move.
+    // Previous move overran: give the pool a rung back. Under budget: reclaim it
+    // one step at a time. Bounded to two plies so the ladder cannot collapse.
+    if (ms > SLOW_MS) costGuard = Math.min(2, costGuard + 1);
+    else if (ms < FAST_MS) costGuard = Math.max(0, costGuard - 1);
+
+    // Depth for the next move. The position decides, with the cost guard acting
+    // only as a veto: a time-driven controller on its own oscillates between two
+    // plies every move, because a table hit can make a deep search look cheap.
     if (!forcedDepth) {
-      let minFree = 16;
+      // Widest legal direction: the search budget is set by the largest tree,
+      // so that is the number the ladder has to respect. An illegal direction
+      // leaves zero cells and must not count as "crowded".
+      let wideFree = 0;
       for (let d = 0; d < 4; d++) {
         const n = freeCounts[d] | 0;
-        if (n > 0 && n < minFree) minFree = n;
+        if (n > wideFree) wideFree = n;
       }
       // Walk the ladder: every rung is gated on a crowding threshold, so a ply
       // is bought only when the reduced branching factor can pay for it.
-      if (minFree <= deepFree)          depth = Math.min(depthCap, 6);
-      else if (minFree <= endgameFree)  depth = Math.min(depthCap, 5);
-      else                              depth = Math.min(depthCap, 4);
-      if (depth < DEPTH_MIN) depth = DEPTH_MIN;
+      if (deepFree > 0 && wideFree <= deepFree) depth = Math.min(depthCap, 6);
+      else if (wideFree <= endgameFree)         depth = Math.min(depthCap, 5);
+      else                                      depth = Math.min(depthCap, 4);
+      depth = Math.max(DEPTH_MIN, depth - costGuard);
     }
 
     return { scores, ms, depth };
@@ -308,6 +324,7 @@
   // clearing once per game also puts every game back on the same depth policy.
   function reset() {
     depth = 4;
+    costGuard = 0;
     if (core) core.clearTT();
     if (!ready) return Promise.resolve(0);
     let left = workers.length;
