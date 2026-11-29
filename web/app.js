@@ -95,7 +95,7 @@
   let queuedDir = -1;        // one slot of lookahead for human input
   let token = 0;
   let gameOver = false;
-  let pendingRestart = false;   // 终局遮罩已关闭、盘面仍保留，等下一次输入再开新局
+  let pendingRestart = false;   // game-over overlay dismissed, final board retained until the next input
   let reachedGoal = false;
 
   let autoOn = false;
@@ -141,8 +141,11 @@
     // lane bought five plies while the rest of the board was wide open - and
     // five plies on a wide board is a half-second freeze per move, measured as
     // p95 502 ms against 58 ms with the pessimistic rule.
+    // Strength is a property of the position, not of how fast the tiles are
+    // drawn, so the speed dial leaves the ladder alone: six plies with three
+    // cells free, five with five, four otherwise.
     const engine = window.LiuEngine;
-    if (engine && engine.setTuning) engine.setTuning(5, 3);
+    if (engine && engine.setTuning) engine.setTuning(6, 5, 3);
 
     speedBtn.textContent = SPEEDS[speedIdx] + 'x';
     speedBtn.title = t('speedTitle') + ' · ' + SPEEDS[speedIdx] + 'x';
@@ -771,7 +774,7 @@
   function doMove(dir) {
     if (gameOver) {
       if (!pendingRestart) return;
-      startGame();               // 保留的最后盘面到此为止，这一手落在新局上
+      startGame();               // the retained final board ends here; this move lands on the new game
     }
     if (autoOn) setAuto(false);
     if (animating) { queuedDir = dir; return; }

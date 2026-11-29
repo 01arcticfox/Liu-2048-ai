@@ -539,7 +539,7 @@ html[data-theme="light"] .hint .chev {
 }
 .overlay[hidden] { display: none; }
 
-/* 终局：不模糊，玩家要能看清最后落成的盘面 */
+/* Game over: no blur, so the final board stays legible behind the card. */
 .overlay.keep .ov-card {
   background: var(--keep-card-bg);
   border: 1px solid var(--panel-brd);

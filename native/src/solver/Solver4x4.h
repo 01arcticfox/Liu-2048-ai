@@ -133,7 +133,7 @@ public:
 	}
 	// Value of a board under the current table (no search, no mutex: the trainer
 	// runs single threaded against its own copy).
-	float tableValue(const BoardMatrix& board) const { return evaluate(encode(board)); }
+	float tableValue(const BoardMatrix& board) { return evaluate(enc(board)); }
 
 	std::vector<MoveScore> getAllMoveScores(const BoardMatrix& board) {
 		std::lock_guard<std::mutex> lk(m_mutex);
@@ -141,7 +141,7 @@ public:
 		std::vector<MoveScore> out;
 		out.reserve(4);
 
-		const uint64_t data = encode(board);
+		const uint64_t data = enc(board);
 		const Moves mv = getMoves(data);
 		const uint64_t arr[4] = { mv.right, mv.left, mv.up, mv.down };
 		const Formation f = get(data);
@@ -204,7 +204,7 @@ public:
 		std::vector<MoveScore> out;
 		out.reserve(4);
 
-		const uint64_t data = encode(board);
+		const uint64_t data = enc(board);
 		const Moves mv = getMoves(data);
 		const uint64_t arr[4] = { mv.right, mv.left, mv.up, mv.down };
 		const Formation f = get(data);
@@ -298,6 +298,8 @@ public:
 	// Extra reward for merges between large tiles. Unlike a fixed shape this
 	// imposes no corridor: it simply makes two 8192 tiles more attractive than
 	// two 32 tiles, which is what building a second 32768 requires.
+	void setWindow(int w) { std::lock_guard<std::mutex> lk(m_mutex); m_window = std::clamp(w, 12, 15); }
+
 	void setHiMerge(float w, int threshold) {
 		std::lock_guard<std::mutex> lk(m_mutex);
 		m_wHiMerge = w;
@@ -309,6 +311,13 @@ public:
 
 	// Accept transposition entries that were searched deeper than the request.
 	void setTtDeep(bool on) { std::lock_guard<std::mutex> lk(m_mutex); m_ttDeep = on; }
+	// Reference layout: one slot per hash, written unconditionally. There is no
+	// read-before-write, so the victim never depends on what another thread
+	// happened to store, which is what made the multi-threaded play
+	// non-reproducible. Recent entries always win, which suits a search that
+	// re-walks the same tree on every move.
+	void setTtDirect(bool on) { std::lock_guard<std::mutex> lk(m_mutex); m_ttDirect = on; }
+
 	void setTtWays(int n)   { std::lock_guard<std::mutex> lk(m_mutex); m_ttWays = (n >= 2 ? 2 : 1); }
 	void setTtSlack(int n)  { std::lock_guard<std::mutex> lk(m_mutex); m_ttSlack = std::clamp(n, 0, 3); }
 
@@ -345,7 +354,7 @@ public:
 	// root moves on separate instances (sharing one transposition table).
 	int searchDepth(const BoardMatrix& board) {
 		std::lock_guard<std::mutex> lk(m_mutex);
-		const uint64_t data = encode(board);
+		const uint64_t data = enc(board);
 		const Moves mv = getMoves(data);
 		const uint64_t arr[4] = { mv.right, mv.left, mv.up, mv.down };
 		const Formation f = get(data);
@@ -374,7 +383,7 @@ public:
 		std::lock_guard<std::mutex> lk(m_mutex);
 		if (dir < 0 || dir > 3 || depth < 1) return INVALID_SCORE;
 
-		const uint64_t data = encode(board);
+		const uint64_t data = enc(board);
 		const Moves mv = getMoves(data);
 		const uint64_t arr[4] = { mv.right, mv.left, mv.up, mv.down };
 		if (arr[dir] == data) return INVALID_SCORE;
@@ -397,7 +406,7 @@ public:
 	int freeAfterMove(const BoardMatrix& board, int dir) {
 		std::lock_guard<std::mutex> lk(m_mutex);
 		if (dir < 0 || dir > 3) return -1;
-		const uint64_t data = encode(board);
+		const uint64_t data = enc(board);
 		const Moves mv = getMoves(data);
 		const uint64_t arr[4] = { mv.right, mv.left, mv.up, mv.down };
 		if (arr[dir] == data) return -1;
@@ -410,7 +419,7 @@ public:
 		if (dir < 0 || dir > 3 || depth < 1 || nShards < 1 || shard < 0 || shard >= nShards)
 			return INVALID_SCORE;
 
-		const uint64_t data = encode(board);
+		const uint64_t data = enc(board);
 		const Moves mv = getMoves(data);
 		const uint64_t arr[4] = { mv.right, mv.left, mv.up, mv.down };
 		if (arr[dir] == data) return INVALID_SCORE;
@@ -431,13 +440,13 @@ public:
 
 	float evaluateBoard(const BoardMatrix& board) {
 		std::lock_guard<std::mutex> lk(m_mutex);
-		return evaluate(encode(board));
+		return evaluate(enc(board));
 	}
 
 	std::vector<float> debugScoreAtDepth(const BoardMatrix& board, int depth) {
 		std::lock_guard<std::mutex> lk(m_mutex);
 		cacheClear();
-		const uint64_t data = encode(board);
+		const uint64_t data = enc(board);
 		const Moves mv = getMoves(data);
 		const uint64_t arr[4] = { mv.right, mv.left, mv.up, mv.down };
 		const Formation f = get(data);
@@ -464,7 +473,7 @@ public:
 	std::vector<float> debugRawScores(const BoardMatrix& board) {
 		std::lock_guard<std::mutex> lk(m_mutex);
 		cacheClear();
-		const uint64_t data = encode(board);
+		const uint64_t data = enc(board);
 		const Moves mv = getMoves(data);
 		const Formation f = get(data);
 		const uint64_t arr[4] = { mv.up, mv.right, mv.down, mv.left };
@@ -493,7 +502,7 @@ public:
 
 	int debugDepth(const BoardMatrix& board) {
 		std::lock_guard<std::mutex> lk(m_mutex);
-		const uint64_t data = encode(board);
+		const uint64_t data = enc(board);
 		const Moves mv = getMoves(data);
 		const uint64_t arr[4] = { mv.right, mv.left, mv.up, mv.down };
 		const Formation f = get(data);
@@ -512,7 +521,7 @@ public:
 
 	std::vector<BoardMatrix> debugMoveBoards(const BoardMatrix& board) {
 		std::lock_guard<std::mutex> lk(m_mutex);
-		const uint64_t data = encode(board);
+		const uint64_t data = enc(board);
 		const Moves mv = getMoves(data);
 		const uint64_t arr[4] = { mv.right, mv.left, mv.up, mv.down };
 		std::vector<BoardMatrix> out;
@@ -959,6 +968,11 @@ private:
 		std::memcpy(&v.bits, &score, 4);
 		v.depth = depth;
 
+		if (m_ttDirect) {
+			storeSlot(hashBits(board, m_cache->bits), v);
+			return;
+		}
+
 		if (m_ttWays < 2) {
 			const std::size_t i = hashBits(board, m_cache->bits);
 			const Slot old = loadSlot(i);
@@ -990,7 +1004,7 @@ private:
 	// price of the extra effective depth (--ttshallow turns it off for an A/B).
 	__forceinline bool cacheQuery(uint64_t board, uint8_t depth, float& out) const {
 		const uint64_t k = keyOf(board);
-		if (m_ttWays < 2) {
+		if (m_ttDirect || m_ttWays < 2) {
 			const Slot v = loadSlot(hashBits(board, m_cache->bits));
 			if (v.key != k) return false;
 			if (!m_ttDeep) { if (v.depth != (uint32_t)depth) return false; }
@@ -1108,6 +1122,7 @@ private:
 
 	bool m_ignoreFormation = false;
 	int   m_pruneDepth  = 0;
+	bool  m_ttDirect    = false;  // reference policy: direct-mapped, overwrite always
 	bool  m_ttDeep      = true;
 	int   m_ttWays      = 1;    // slots per hash bucket; 2 measured no gain
 	int   m_ttSlack     = 0;    // accept entries up to N plies shallower
@@ -1204,6 +1219,60 @@ private:
 			if (!skip4) score += w4 * maxNode(board | (tile << 1), depth, nf, w4);
 		}
 		return score;
+	}
+
+	// Rank window. A cell holds a 4-bit rank, so 15 is the highest value one
+	// cell can name (32768). Capping there made a merge of two 32768s score as a
+	// no-op and left the search blind above 32768. Instead the window slides up
+	// when a larger tile appears and every cell is encoded relative to it, so
+	// 65536 is rank 15 and 32768 is rank 14. Values under 2^shift fold onto rank
+	// 1, which only happens once 65536 exists and still keeps the board legal
+	// (occupied stays occupied, so no move is invented).
+	int m_shift = 0;
+	// Highest rank the window lets the *current* max tile occupy. 15 means the
+	// top tile fills the last rank (no lookahead: two of them merge into a value
+	// the encoding cannot name). 14 keeps one rank free so the merge target is
+	// representable, which is what makes 65536 plannable.
+	int m_window = 15;
+
+	int shiftOf(const BoardMatrix& board) const {
+		int maxLog = 0;
+		for (int r = 0; r < 4; ++r) {
+			for (int c = 0; c < 4; ++c) {
+				int v = board[r][c];
+				int l = 0;
+				while (v > 1) { v >>= 1; ++l; }
+				if (l > maxLog) maxLog = l;
+			}
+		}
+		return maxLog > m_window ? maxLog - m_window : 0;
+	}
+
+	// Transposition entries are keyed on the encoded board, and the same 64 bits
+	// mean a different position once the window moves, so the table is dropped
+	// the one time the shift changes.
+	uint64_t enc(const BoardMatrix& board) {
+		const int sh = shiftOf(board);
+		if (sh != m_shift) {
+			m_shift = sh;
+			if (m_cache && m_cache->bits > 0) cacheClear();
+		}
+		uint64_t data = 0;
+		for (int r = 0; r < 4; ++r) {
+			for (int c = 0; c < 4; ++c) {
+				int v = board[r][c];
+				int rank = 0;
+				if (v > 0) {
+					int l = 0;
+					while (v > 1) { v >>= 1; ++l; }
+					rank = l - sh;
+					if (rank < 1) rank = 1;      // shift>0 folds 2..2^shift onto 4
+					if (rank > 15) rank = 15;
+				}
+				data |= (uint64_t)rank << ((3 - r) * 16 + 4 * c);
+			}
+		}
+		return data;
 	}
 
 	static uint64_t encode(const BoardMatrix& board) {

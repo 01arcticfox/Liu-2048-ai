@@ -11,7 +11,7 @@
 
 (function (global) {
   const MAX_WORKERS = 16;
-  const VERSION = '12';
+  const VERSION = '13';
   const FORM_W = 0, FORM_T = 9;     // original evaluator; 300,9 re-enables the A/B candidate
   const query = typeof location !== 'undefined' ? new URLSearchParams(location.search) : new URLSearchParams();
 
@@ -29,26 +29,31 @@
   const idle = [];               // worker indices currently free
   const busy = [];
 
-  // Depth per move. Measured on sixteen workers: depth 4 costs 20-30 ms, depth 5
-  // costs 190-400 ms - one more ply is thirteen times the work here, because the
-  // table has nothing cached for it yet. So the open board plays at four plies,
-  // and only the crowded endgame, where the branch factor collapses, pays for
-  // five. That keeps the pace at tens of moves per second without weakening the
-  // part of the game that decides the score.
+  // Depth per move. Measured on sixteen workers: depth 4 costs 20-30 ms and
+  // depth 5 costs 190-400 ms, because a deeper ply has no table entries yet and
+  // therefore pays the full branching factor. The open board therefore plays at
+  // four plies, and the ladder below spends the extra plies only where the
+  // branch factor has collapsed far enough to make them affordable.
+  //
+  // That is also where the game is decided: 32768 is won or lost with four to
+  // six cells free, not on an open board. Grading the endgame instead of
+  // applying a single threshold is what makes this build the strong one.
   let depth = 4;
   const DEPTH_MIN = 3;
-  const DEPTH_MAX = 6;
+  const DEPTH_MAX = 7;
 
-  // Depth policy: four plies while the board is open, five once it is crowded.
-  // The page sets this once (see applySpeed) and the speed button no longer
-  // touches it - capping depth at 8x made the fastest setting the weakest.
-  let depthCap = 5;
-  let endgameFree = 5;
+  // Depth ladder, keyed on the number of empty cells left by the quietest
+  // direction. Each rung is roughly the same wall-clock cost as the one below.
+  let depthCap = 6;       // ceiling; the ladder never asks for more than this
+  let endgameFree = 5;    // <= this many free cells earns the five-ply rung
+  let deepFree = 3;       // <= this many free cells earns the six-ply rung
 
   const qCapRaw = query.get('cap');
   const qFreeRaw = query.get('endfree');
+  const qDeepRaw = query.get('deepfree');
   if (qCapRaw !== null) depthCap = Math.max(DEPTH_MIN, Math.min(Number(qCapRaw) | 0, DEPTH_MAX));
   if (qFreeRaw !== null) endgameFree = Math.max(0, Math.min(Number(qFreeRaw) | 0, 15));
+  if (qDeepRaw !== null) deepFree = Math.max(0, Math.min(Number(qDeepRaw) | 0, 15));
 
   const forcedDepth = Number(query.get('depth') || 0);
   if (forcedDepth > 0) depth = Math.max(DEPTH_MIN, Math.min(DEPTH_MAX, forcedDepth | 0));
@@ -286,9 +291,11 @@
         const n = freeCounts[d] | 0;
         if (n > 0 && n < minFree) minFree = n;
       }
-      // Five plies only where the branch factor has collapsed enough to pay for
-      // them. The threshold and the ceiling both come from the tuning below.
-      depth = minFree <= endgameFree ? Math.min(depthCap, 5) : Math.min(depthCap, 4);
+      // Walk the ladder: every rung is gated on a crowding threshold, so a ply
+      // is bought only when the reduced branching factor can pay for it.
+      if (minFree <= deepFree)          depth = Math.min(depthCap, 6);
+      else if (minFree <= endgameFree)  depth = Math.min(depthCap, 5);
+      else                              depth = Math.min(depthCap, 4);
       if (depth < DEPTH_MIN) depth = DEPTH_MIN;
     }
 
@@ -328,13 +335,14 @@
     applyMove,
     get depth() { return depth; },
     set depth(v) { depth = Math.max(DEPTH_MIN, Math.min(DEPTH_MAX, v | 0)); },
-    // cap: highest depth the pool may use; free: how many empty cells (after the
-    // quietest move) earn the extra ply.
-    setTuning(cap, free) {
+    // cap: highest depth the ladder may reach; free / deep: the crowding
+    // thresholds that unlock the five- and six-ply rungs.
+    setTuning(cap, free, deep) {
       depthCap = Math.max(DEPTH_MIN, Math.min(DEPTH_MAX, cap | 0));
-      endgameFree = Math.max(0, Math.min(15, free | 0));
+      if (free !== undefined) endgameFree = Math.max(0, Math.min(15, free | 0));
+      if (deep !== undefined) deepFree = Math.max(0, Math.min(15, deep | 0));
     },
-    get tuning() { return { depthCap, endgameFree }; },
+    get tuning() { return { depthCap, endgameFree, deepFree }; },
     workerCount,
     stats() {
       return { workers: workers.length, idle: idle.length, queued: queue.length - qhead, depth, taskMs, taskCount };
