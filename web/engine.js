@@ -11,7 +11,7 @@
 
 (function (global) {
   const MAX_WORKERS = 16;
-  const VERSION = '15';
+  const VERSION = '16';
   const FORM_W = 0, FORM_T = 9;     // original evaluator; 300,9 re-enables the A/B candidate
   const query = typeof location !== 'undefined' ? new URLSearchParams(location.search) : new URLSearchParams();
 
@@ -71,8 +71,15 @@
   function workerCount() {
     const forced = Number(query.get('workers') || 0);
     if (forced > 0) return Math.max(1, Math.min(forced, MAX_WORKERS));
+    // hardwareConcurrency reports logical CPUs, so a 8-core/16-thread laptop
+    // asks for sixteen workers. Sixteen searches on eight cores do not finish a
+    // move sooner: they queue behind each other on the same execution units,
+    // evict each other's transposition tables out of L2, and pay double the
+    // message traffic. Halving above four logical CPUs is the cheap
+    // approximation of the physical core count.
     const hw = navigator.hardwareConcurrency || 4;
-    return Math.max(1, Math.min(hw, MAX_WORKERS));
+    const cores = hw < 8 ? hw : Math.round(hw / 2);
+    return Math.max(1, Math.min(cores, MAX_WORKERS));
   }
 
   // Hands the next queued task to every worker that is free. Called when tasks
