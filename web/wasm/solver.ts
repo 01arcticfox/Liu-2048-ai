@@ -176,6 +176,7 @@ function buildLineScore(): void {
 }
 
 export function init(): void {
+  initPatterns();
   buildPowTables();
   buildMoveTables();
   buildLineScore();
@@ -300,14 +301,201 @@ export function resetNodes(): void { nodes = 0; }
   return h;
 }
 
+// ------------------------------------------------------------- formation rule
+//
+// The native engine prunes with a rule that has no equivalent anywhere else: it
+// describes the layout of the largest tiles as one of 24 patterns and skips any
+// move that leaves the cells of that pattern without a large tile. It is a
+// branching-factor shortcut rather than a positional score - the tree simply
+// stops expanding in directions that break the layout, which is what frees the
+// plies the desktop build spends. Ported here bit for bit so the browser plays
+// the same tree the desktop build plays; `setFormation(0)` turns it off for A/B.
+//
+// A formation is four masks. `even`/`odd` mark the cells that must still hold a
+// tile of at least `cutoff`; `addend` is the SWAR constant that tests that in one
+// 64-bit add per lane parity; `layout` is the large-tile set the masks were built
+// for, and is what makes the cheap "has anything large moved?" refresh possible.
+
+const MIN_RANK: i32 = 9;
+const FM_SLOTS: i32 = 26;          // one formation per remaining depth, DFS-safe
+const FM_SCRATCH: i32 = 25;        // the root's own formation
+let fmEven: StaticArray<i64> = new StaticArray<i64>(FM_SLOTS);
+let fmOdd: StaticArray<i64> = new StaticArray<i64>(FM_SLOTS);
+let fmAddend: StaticArray<i64> = new StaticArray<i64>(FM_SLOTS);
+let fmLayout: StaticArray<i64> = new StaticArray<i64>(FM_SLOTS);
+let formationOn: bool = true;
+
+export function setFormation(on: i32): void { formationOn = on != 0; }
+
+@inline function pack2(hi: i32, lo: i32): i64 {
+  return (i64(hi) << 32) | (i64(lo) & 0xFFFFFFFF);
+}
+
+const FM_LANES: i64 = pack2(0x0F0F0F0F, 0x0F0F0F0F);
+const FM_ONES: i64 = pack2(0x01010101, 0x01010101);
+const FM_GUARD: i64 = pack2(0x80808080, 0x80808080);
+
+// The 24 layouts, exactly the native table.
+let FM_PATTERNS: StaticArray<i64> = new StaticArray<i64>(24);
+function initPatterns(): void {
+  FM_PATTERNS[0] = pack2(0x00000000, 0xff00fff0);
+  FM_PATTERNS[1] = pack2(0x0fff00ff, 0x00000000);
+  FM_PATTERNS[2] = pack2(0x0000000f, 0x00ff00ff);
+  FM_PATTERNS[3] = pack2(0xff00ff00, 0xf0000000);
+  FM_PATTERNS[4] = pack2(0xfff0ff00, 0x00000000);
+  FM_PATTERNS[5] = pack2(0x00ff00ff, 0x000f0000);
+  FM_PATTERNS[6] = pack2(0x0000f000, 0xff00ff00);
+  FM_PATTERNS[7] = pack2(0x00000000, 0x00ff0fff);
+  FM_PATTERNS[8] = pack2(0xff00ff00, 0x00000000);
+  FM_PATTERNS[9] = pack2(0x00ff00ff, 0x00000000);
+  FM_PATTERNS[10] = pack2(0x00000000, 0xff00ff00);
+  FM_PATTERNS[11] = pack2(0x00000000, 0x00ff00ff);
+  FM_PATTERNS[12] = pack2(0xff00f000, 0x00000000);
+  FM_PATTERNS[13] = pack2(0x00ff000f, 0x00000000);
+  FM_PATTERNS[14] = pack2(0x00000000, 0xf000ff00);
+  FM_PATTERNS[15] = pack2(0x00000000, 0x000f00ff);
+  FM_PATTERNS[16] = pack2(0xff000000, 0x00000000);
+  FM_PATTERNS[17] = pack2(0x000f000f, 0x00000000);
+  FM_PATTERNS[18] = pack2(0x00000000, 0xf000f000);
+  FM_PATTERNS[19] = pack2(0x00000000, 0x000000ff);
+  FM_PATTERNS[20] = pack2(0x00000000, 0x0000ff00);
+  FM_PATTERNS[21] = pack2(0x00ff0000, 0x00000000);
+  FM_PATTERNS[22] = pack2(0x00000000, 0x000f000f);
+  FM_PATTERNS[23] = pack2(0xf000f000, 0x00000000);
+}
+
+// SWAR "which cells hold at least `rank`": one add per lane parity, then the
+// guard bit is read back as 0/1 per cell. Returns a 16-bit cell mask.
+@inline function atLeast(board: i64, rank: i32): i64 {
+  const evens = board & FM_LANES;
+  const odds = (board >> 4) & FM_LANES;
+  const addend = i64(0x80 - rank) * FM_ONES;
+  const evenHit = (evens + addend) & FM_GUARD;
+  const oddHit = (odds + addend) & FM_GUARD;
+  const evenCells = (evenHit >> 3) - (evenHit >> 7);
+  const oddCells = (oddHit >> 3) - (oddHit >> 7);
+  return evenCells | (oddCells << 4);
+}
+
+@inline function largeTiles(board: i64): i64 {
+  return board & atLeast(board, MIN_RANK);
+}
+
+// True when every cell the masks mark still holds a large tile.
+@inline function intactAt(slot: i32, board: i64): bool {
+  const e = fmEven[slot];
+  const o = fmOdd[slot];
+  if ((e | o) == 0) return true;
+  const add = fmAddend[slot];
+  const evens = board & FM_LANES;
+  const odds = (board >> 4) & FM_LANES;
+  return ((evens + add) & e) == e && ((odds + add) & o) == o;
+}
+
+@inline function ctz32(v: i32): i32 {
+  let n = 0;
+  let x = v;
+  if (x == 0) return 32;
+  while ((x & 1) == 0) { x >>= 1; n += 1; }
+  return n;
+}
+
+@inline function maskedValue(board: i64, cells: i64): i64 {
+  let masked = board & cells;
+  let total: i64 = 0;
+  for (let i = 0; i < 16; i += 1) {
+    const tile = i32(masked & 0xF);
+    masked >>= 4;
+    if (tile != 0) total += i64(1) << i64(tile);
+  }
+  return total;
+}
+
+// Rebuilds the formation for `board` into `slot`.
+function formGet(board: i64, slot: i32): void {
+  const layout = largeTiles(board);
+  fmEven[slot] = 0;
+  fmOdd[slot] = 0;
+  fmAddend[slot] = 0;
+  fmLayout[slot] = layout;
+
+  let present: i32 = 0;
+  let repeated: i32 = 0;
+  for (let i = 0; i < 16; i += 1) {
+    const tile = i32((board >> i64(i * 4)) & 0xF);
+    if (tile < MIN_RANK) continue;
+    const bit = 1 << tile;
+    repeated |= present & bit;
+    present |= bit;
+  }
+  if (present == 0) return;
+
+  let cutoff = ctz32(present) + 1;
+  if (cutoff > 15) cutoff = 15;
+  // A repeated rank above the cutoff means the pattern cannot be expressed as a
+  // set of large-tile cells, so no rule applies to this board.
+  if ((repeated >> cutoff) != 0) return;
+
+  const big = atLeast(board, cutoff);
+  const addend = i64(0x80 - cutoff) * FM_ONES;
+  let bestValue: i64 = 0;
+  let bestCells: i64 = 0;
+  for (let k = 0; k < 24; k += 1) {
+    const cells = FM_PATTERNS[k];
+    if ((big & cells) != cells) continue;
+    const value = maskedValue(board, cells);
+    if (value <= bestValue) continue;
+    bestValue = value;
+    bestCells = cells;
+  }
+  if (bestCells == 0) return;
+  fmEven[slot] = (bestCells & FM_ONES) << 7;
+  fmOdd[slot] = ((bestCells >> 4) & FM_ONES) << 7;
+  fmAddend[slot] = addend;
+}
+
+// The parent's formation still describes this board as long as no large tile
+// moved, which a spawn never does - so this is the cheap path in the inner loop.
+@inline function formUpdate(board: i64, slot: i32): void {
+  const layout = largeTiles(board);
+  const ps = slot + 1;
+  if (ps < FM_SLOTS && fmLayout[ps] == layout) {
+    fmEven[slot] = fmEven[ps];
+    fmOdd[slot] = fmOdd[ps];
+    fmAddend[slot] = fmAddend[ps];
+    fmLayout[slot] = layout;
+    return;
+  }
+  formGet(board, slot);
+}
+
+// The root gate: a direction that breaks the layout is not considered at all,
+// unless every direction breaks it (then the rule has nothing to say).
+function rootDirAllowed(r0: i32, r1: i32, r2: i32, r3: i32, dir: i32, moved: i64): bool {
+  if (!formationOn) return true;
+  formGet(pack4(r0, r1, r2, r3), FM_SCRATCH);
+  let anyIntact = false;
+  for (let k = 0; k < 4; k += 1) {
+    if (k == dir) continue;
+    if (applyMove(r0, r1, r2, r3, k) < 0) continue;
+    if (intactAt(FM_SCRATCH, pack4(t0, t1, t2, t3))) { anyIntact = true; break; }
+  }
+  if (!anyIntact) return true;
+  return intactAt(FM_SCRATCH, moved);
+}
+
 // ---------------------------------------------------------------- search
 
 function maxNode(r0: i32, r1: i32, r2: i32, r3: i32, depth: i32): f32 {
   nodes += 1;
   let best: f32 = 0;
+  const slot = depth < 0 ? 0 : depth > FM_SLOTS - 3 ? FM_SLOTS - 3 : depth;
   for (let d = 0; d < 4; ++d) {
     const g = applyMove(r0, r1, r2, r3, d);
     if (g < 0) continue;
+    // The formation rule lives here and nowhere else: a move that leaves a cell
+    // of the large-tile pattern without a large tile is not expanded at all.
+    if (formationOn && !intactAt(slot, pack4(t0, t1, t2, t3))) continue;
     const v = expectNode(t0, t1, t2, t3, depth - 1);
     if (v > best) best = v;
   }
@@ -343,6 +531,11 @@ function expectNode(r0: i32, r1: i32, r2: i32, r3: i32, depth: i32): f32 {
   if ((r3 & 0xF000) == 0) { mask |= 32768; n += 1; }
 
   if (n == 0) return evalBoard(r0, r1, r2, r3);
+
+  if (formationOn) {
+    const slot = depth > FM_SLOTS - 3 ? FM_SLOTS - 3 : depth;
+    formUpdate(pack4(r0, r1, r2, r3), slot);
+  }
 
   const w2: f32 = 0.9 / f32(n);
   const w4: f32 = 0.1 / f32(n);
@@ -388,6 +581,9 @@ export function scoreShard(r0: i32, r1: i32, r2: i32, r3: i32,
   const g = applyMove(r0, r1, r2, r3, dir);
   if (g < 0) return -1e30;
   const b0 = t0, b1 = t1, b2 = t2, b3 = t3;
+  const moved = pack4(b0, b1, b2, b3);
+  if (!rootDirAllowed(r0, r1, r2, r3, dir, moved)) return -1e30;
+  if (formationOn) formGet(moved, depth > FM_SLOTS - 3 ? FM_SLOTS - 3 : depth);
   const w2: f32 = 0.9 / f32(nShard);
   const w4: f32 = 0.1 / f32(nShard);
   let seen = 0;
@@ -446,6 +642,10 @@ export function scoreCellMove(r0: i32, r1: i32, r2: i32, r3: i32,
   const g = applyMove(r0, r1, r2, r3, dir);
   if (g < 0) return -1e30;
   const b0 = t0, b1 = t1, b2 = t2, b3 = t3;
+  const dep = depth < 1 ? 1 : depth > FM_SLOTS - 3 ? FM_SLOTS - 3 : depth;
+  const moved = pack4(b0, b1, b2, b3);
+  if (!rootDirAllowed(r0, r1, r2, r3, dir, moved)) return -1e30;
+  if (formationOn) formGet(moved, dep);
   const tile: i32 = move < 4 ? 1 : 2;
   const dir2: i32 = move & 3;
   let seen = 0;
@@ -465,7 +665,8 @@ export function scoreCellMove(r0: i32, r1: i32, r2: i32, r3: i32,
       else if (row == 2) a2 |= tile << shift;
       else a3 |= tile << shift;
       if (applyMove(a0, a1, a2, a3, dir2) < 0) return -1e30;
-      return expectNode(t0, t1, t2, t3, depth - 1);
+      if (formationOn && !intactAt(dep, pack4(t0, t1, t2, t3))) return -1e30;
+      return expectNode(t0, t1, t2, t3, dep - 1);
     }
     seen += 1;
   }
@@ -481,6 +682,10 @@ export function scoreCellSpawn(r0: i32, r1: i32, r2: i32, r3: i32,
   const g = applyMove(r0, r1, r2, r3, dir);
   if (g < 0) return -1e30;
   const b0 = t0, b1 = t1, b2 = t2, b3 = t3;
+  const dep = depth < 1 ? 1 : depth > FM_SLOTS - 3 ? FM_SLOTS - 3 : depth;
+  const moved = pack4(b0, b1, b2, b3);
+  if (!rootDirAllowed(r0, r1, r2, r3, dir, moved)) return -1e30;
+  if (formationOn) formGet(moved, dep);
   let seen = 0;
   for (let cell = 0; cell < 16; ++cell) {
     const row = cell >> 2;
@@ -497,13 +702,9 @@ export function scoreCellSpawn(r0: i32, r1: i32, r2: i32, r3: i32,
       else if (row == 1) a1 |= tile << shift;
       else if (row == 2) a2 |= tile << shift;
       else a3 |= tile << shift;
-      let best: f32 = 0;
-      for (let d = 0; d < 4; ++d) {
-        if (applyMove(a0, a1, a2, a3, d) < 0) continue;
-        const v = expectNode(t0, t1, t2, t3, depth - 1);
-        if (v > best) best = v;
-      }
-      return best;
+      // The spawn cannot move a large tile, so the formation above still
+      // describes this board; the max over moves - and the rule - happen here.
+      return maxNode(a0, a1, a2, a3, dep);
     }
     seen += 1;
   }

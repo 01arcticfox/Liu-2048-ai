@@ -71,27 +71,38 @@ Both are defaults. The released build also pins the transposition table to 2^18
 slots, keeps the depth-preferred replacement policy, leaves four-spawn pruning
 off, and uses no positional bias in the evaluator.
 
-The browser build runs the same search on up to sixteen workers. Depth is a cliff
-there, not a dial: measured over sixty real moves with a pool of eight, four
-plies cost 53 ms and five plies cost 726 ms - thirteen times as much for one ply,
-whatever the position looks like. That single number decides the whole browser
-policy, and it is why the page plays five plies everywhere and pays for a sixth
-only when every direction has collapsed:
+The browser build cannot afford the desktop build's depth: one ply costs an order
+of magnitude more there than the previous one, and measured over real games four
+plies cost 53 ms while five cost 726 ms. So it uses the desktop build's *other*
+depth policy, which is also this repository's default for a budget: **iterative
+deepening under a node budget**. A move spends the same number of nodes wherever
+it is played; the depth that fits is whatever the position allows, and a phone and
+a workstation differ only in how long they take.
+
+That makes the budget the only speed knob. At 1.5 M nodes over 220 real moves
+(8 workers): median 31 ms, p90 185 ms, worst 455 ms, playing four plies on an open
+board and five once the board fills - the opposite shape to a fixed depth, which
+would either crawl early or starve the endgame.
 
 | Configuration (8 workers, real games) | p50 | p90 | max |
 |---|---|---|---|
 | four plies, no leaf pruning | 53 ms | 77 ms | 92 ms |
 | five plies, no leaf pruning | 726 ms | 1,081 ms | 1,225 ms |
-| five plies, 4-spawn dropped at the last layer | **379 ms** | **469 ms** | **628 ms** |
-| five plies, 4-spawn dropped at the last two layers | 234 ms | 284 ms | 303 ms |
+| five plies, 4-spawn dropped at the last layer | 379 ms | 469 ms | 628 ms |
+| **1.5 M node budget (shipped)** | **31 ms** | **185 ms** | **455 ms** |
 
-The shipped browser build uses the third row. Dropping the 4-spawn child at the
-last expansion layer carries 10% of the chance-node probability and about half of
-the leaf cost, so it multiplies every leaf value by exactly 0.9 - and a constant
-on all leaves cannot reorder root moves. Checked on 108 sampled positions: the
-chosen move was identical in 108 of 108, and the value bias was 10.0% in every
-one. Two layers is a different trade (93% of moves unchanged, 19% bias) and is
-available as `?prune=2`, not as the default.
+Dropping the 4-spawn child at the last expansion layer carries 10% of the
+chance-node probability and about half of the leaf cost, so it multiplies every
+leaf value by exactly 0.9 - and a constant on all leaves cannot reorder root
+moves. Checked on 108 sampled positions: the chosen move was identical in 108 of
+108, with a 10.0% value bias in each. It is on by default; `?prune=2` is the
+deeper variant (93% of moves unchanged, 19% bias).
+
+The large-tile formation rule is ported from the desktop engine and validated
+against it, but it is **off by default**: at equal depth it cost 20% more time here
+and slightly more nodes, because the rule's bookkeeping (rebuilding the layout
+whenever a merge changes it) is not repaid at four or five plies. `?form=1` turns
+it on for A/B runs.
 
 ## How the engine works
 

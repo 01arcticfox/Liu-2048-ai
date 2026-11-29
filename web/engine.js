@@ -11,7 +11,7 @@
 
 (function (global) {
   const MAX_WORKERS = 16;
-  const VERSION = '17';
+  const VERSION = '18';
   const FORM_W = 0, FORM_T = 9;     // original evaluator; 300,9 re-enables the A/B candidate
   const query = typeof location !== 'undefined' ? new URLSearchParams(location.search) : new URLSearchParams();
 
@@ -30,73 +30,43 @@
   const busy = [];
   let liveWorkers = 0;      // workers that reported ready and have not died
 
-  // Depth per move. Two signals decide it.
+  // Depth per move: iterative deepening under a node budget.
   //
-  // The first is the depth probe in the search core: it expands the tree of
-  // distinct boards breadth-first from this position and reports the last layer
-  // that fitted inside a board budget. That number is what the native build uses
-  // to schedule a move, and it is a far better predictor than a free-cell count,
-  // because six empty cells in a tidy chain collapse into far fewer reachable
-  // boards than six empty cells scattered over the grid.
+  // This is the desktop build's default policy, not an idea of mine. Its own
+  // comment explains why the alternative fails in a browser: the depth probe
+  // counts *distinct boards*, so on a mid-density board it asks for a depth whose
+  // expectimax tree is orders of magnitude larger, and a single move can take
+  // seconds. Spending a fixed number of nodes instead costs the same per move
+  // everywhere and puts the whole budget into as many plies as the position fits.
   //
-  // The second is the measured cost of the move just played. The probe is a
-  // static estimate, so it is allowed to be wrong in either direction; the
-  // measurement is the truth on this device and can veto one ply (or hand one
-  // back). The probe runs on the main thread, so it is recomputed every few
-  // moves rather than every move, and a probe that overruns halves its own
-  // budget - a 70 ms stutter in the middle of an animation is worse than the
-  // extra boards are good.
-  let depth = 4;
-  const DEPTH_MIN = 3;
-  const DEPTH_MAX = 7;
+  // The nodes are counted by the search core and summed over the pool, so the
+  // number is device independent: a phone and a workstation play the same depths
+  // and differ only in how long they take.
+  let depth = 4;                 // depth of the last move, for the HUD
+  const DEPTH_MIN = 2;
+  const DEPTH_MAX = 12;          // the budget stops the climb long before this
 
-  let depthCap = 6;       // ceiling; ?cap=N lowers it
-  let endgameFree = 3;    // ladder fallback: crowding that unlocks six plies
-  let deepFree = 3;
-  // Off by default: measured against the ladder it asks for three plies where
-  // five cost 180 ms, so the ladder owns the decision. `?probe=N` re-enables it.
-  let probeBudget = 0;
-  let probeEvery = 6;          // moves between probes
-  let probeDepth = 0;          // plies that fitted the budget, 0 = no probe yet
+  let nodeBudget = 1500000;
+  let pruneLeaf = 1;             // plies from the leaf that still spawn a 4
+  let formation = 0;             // the large-tile layout branch cut; measured neutral here
+  let probeBudget = 0;           // ?probe=N switches to the probe policy
+  let probeEvery = 6;
+  let probeDepth = 0;
   let probeMs = 0;
   let movesToProbe = 0;
   const PROBE_SLOW_MS = 12;
   const PROBE_FLOOR = 1 << 13;
-  // Plies from the leaf that still spawn a 4. The last expansion layer carries
-  // 10% of the chance-node probability and roughly half of the leaf cost, so
-  // dropping it there is a 1.95x speedup for exactly a 0.9 factor on every leaf
-  // value - and a constant factor on all leaves cannot reorder root moves.
-  // Measured: 108 of 108 sampled positions chose the same move, and the value
-  // bias was 10.0% on every one of them. Two plies is a different trade: 93% of
-  // moves unchanged, 19% bias, so it is left as a knob (?prune=2) rather than
-  // the default.
-  let pruneLeaf = 1;
 
-  // Cost guard. It only ever drops a ply: one ply costs an order of magnitude
-  // more than the previous one in this build, so a move that happened to be
-  // cheap says nothing about the next depth being affordable. The probe is the
-  // only thing allowed to ask for more.
-  let costGuard = 0;
-  // Five plies cost a few hundred milliseconds here whatever the position looks
-  // like, so the guard has to be set against that floor rather than against a
-  // target that only a native build could hit. It demotes on genuine outliers
-  // (a sparse board can still quadruple the cost) and reclaims the ply once the
-  // move comes back under the floor.
-  const SLOW_MS = 800;
-  const FAST_MS = 200;
-
-  const qCapRaw = query.get('cap');
-  const qFreeRaw = query.get('endfree');
-  const qDeepRaw = query.get('deepfree');
+  const qBudgetRaw = query.get('budget');
   const qProbeRaw = query.get('probe');
   const qEveryRaw = query.get('probeevery');
-  if (qCapRaw !== null) depthCap = Math.max(DEPTH_MIN, Math.min(Number(qCapRaw) | 0, DEPTH_MAX));
-  if (qFreeRaw !== null) endgameFree = Math.max(0, Math.min(Number(qFreeRaw) | 0, 15));
-  if (qDeepRaw !== null) deepFree = Math.max(0, Math.min(Number(qDeepRaw) | 0, 15));
+  const qPruneRaw = query.get('prune');
+  const qFormRaw = query.get('form');
+  if (qBudgetRaw !== null) nodeBudget = Math.max(20000, Number(qBudgetRaw) | 0);
   if (qProbeRaw !== null) probeBudget = Math.max(0, Math.min(Number(qProbeRaw) | 0, 262144));
   if (qEveryRaw !== null) probeEvery = Math.max(1, Math.min(Number(qEveryRaw) | 0, 40));
-  const qPruneRaw = query.get('prune');
   if (qPruneRaw !== null) pruneLeaf = Math.max(0, Math.min(Number(qPruneRaw) | 0, 6));
+  if (qFormRaw !== null) formation = Number(qFormRaw) ? 1 : 0;
 
   const forcedDepth = Number(query.get('depth') || 0);
   if (forcedDepth > 0) depth = Math.max(DEPTH_MIN, Math.min(DEPTH_MAX, forcedDepth | 0));
@@ -158,7 +128,7 @@
         const cb = pending.get(m.id);
         if (cb) {
           pending.delete(m.id);
-          cb(m.v);
+          cb(m.v, m.n);
         }
         busy[idx] = 0;
         idle.push(idx);
@@ -183,6 +153,7 @@
     core.setTTBits(ttBits());
     core.setHiMerge(FORM_W, FORM_T);
     if (pruneLeaf && core.setPruneDepth) core.setPruneDepth(pruneLeaf);
+    if (core.setFormation) core.setFormation(formation);
     core.clearTT();
     return core;
   }
@@ -236,7 +207,8 @@
           };
           w.addEventListener('message', onReady);
           w.postMessage({ type: 'init', module: wasmModule, wasm: 'wasm/solver.wasm', ttBits: ttBits(),
-                          hiMerge: [FORM_W, FORM_T], prune: pruneLeaf });
+                          hiMerge: [FORM_W, FORM_T], prune: pruneLeaf,
+                          formation });
         }
       });
     })();
@@ -299,6 +271,73 @@
     probeDepth = d > 0 ? d : 0;
   }
 
+  // One pass over the pool: score all four directions at a fixed depth, and
+  // report how many nodes the pass cost. The node count is the currency the
+  // depth policy spends.
+  function runPass(rows, freeCounts, passDepth) {
+    // Longest job first: a direction with more spawn cells has more work, so it
+    // enters the queue before the cheaper ones, which keeps the tail short.
+    const order = [0, 1, 2, 3].filter((d) => (freeCounts[d] | 0) > 0);
+    order.sort((a, b) => freeCounts[b] - freeCounts[a]);
+
+    const jobs = [];
+    for (const d of order) {
+      const n = freeCounts[d] | 0;
+      for (let s = 0; s < n; s++) {
+        for (let tile = 1; tile <= 2; tile++) jobs.push({ d, s, n, tile });
+      }
+    }
+    const total = jobs.length;
+    if (total === 0) {
+      return Promise.resolve({ scores: [-Infinity, -Infinity, -Infinity, -Infinity], nodes: 0 });
+    }
+
+    const values = new Array(total);
+    const nodeCounts = new Array(total);
+    let arrived = 0;
+    let settleAll = null;
+    const allDone = new Promise((resolve) => { settleAll = resolve; });
+
+    for (let i = 0; i < total; i++) {
+      const job = jobs[i];
+      const id = ++taskSeq;
+      pending.set(id, (v, n) => {
+        values[i] = v;
+        nodeCounts[i] = n || 0;
+        if (++arrived === total) settleAll();
+      });
+      queue.push({
+        id,
+        msg: {
+          type: 'task', id, rows,
+          dir: job.d, shard: job.s, nShard: job.n, tile: job.tile, depth: passDepth,
+        },
+      });
+    }
+    pump();
+
+    return allDone.then(() => {
+      const scores = [-Infinity, -Infinity, -Infinity, -Infinity];
+      let k = 0;
+      let nodes = 0;
+      for (const d of order) {
+        const n = freeCounts[d] | 0;
+        let sum = 0;
+        for (let s = 0; s < n; s++) {
+          const v2 = values[k] ?? 0;
+          const v4 = values[k + 1] ?? 0;
+          nodes += (nodeCounts[k] || 0) + (nodeCounts[k + 1] || 0);
+          k += 2;
+          // The search core floors an all-blocked max node at zero, so the same
+          // floor is applied here rather than propagating the sentinel.
+          sum += (0.9 * Math.max(0, v2) + 0.1 * Math.max(0, v4)) / n;
+        }
+        scores[d] = sum;
+      }
+      return { scores, nodes };
+    });
+  }
+
   // scores: [up, right, down, left]; freeCounts: same indexing, 0 = illegal.
   async function evaluate(rows, freeCounts) {
     const t0 = performance.now();
@@ -313,102 +352,50 @@
       return { scores, ms: performance.now() - t0, depth: depthNow, pool: 0, fallback: true };
     }
 
-    // Depth for this move, decided before anything is queued, so a move is never
-    // dispatched at a depth it cannot afford. The ladder (or the probe, when it
-    // is switched on) sets the level; the guard only ever takes a ply away.
-    if (!forcedDepth) {
+    if (forcedDepth) {
+      const pass = await runPass(rows, freeCounts, forcedDepth);
+      depth = forcedDepth;
+      return { scores: pass.scores, ms: performance.now() - t0, depth, nodes: pass.nodes, pool: liveWorkers };
+    }
+
+    // The probe policy, kept because it is the desktop build's other mode and it
+    // is what `?probe=N` selects. One probe, one pass, no budget.
+    if (probeBudget > 0) {
       if (movesToProbe <= 0 || probeDepth === 0) { runProbe(rows); movesToProbe = probeEvery; }
       movesToProbe -= 1;
-      let target;
-      if (probeDepth > 0) {
-        target = probeDepth;
-      } else {
-        // No probe (a core built before it existed): fall back to the free-cell
-        // ladder, reading the widest legal direction rather than the narrowest.
-        let wideFree = 0;
-        for (let d = 0; d < 4; d++) {
-          const n = freeCounts[d] | 0;
-          if (n > wideFree) wideFree = n;
-        }
-        target = wideFree <= deepFree ? 6 : 5;
+      const target = Math.max(DEPTH_MIN, Math.min(probeDepth, DEPTH_MAX));
+      const pass = await runPass(rows, freeCounts, target);
+      depth = target;
+      return { scores: pass.scores, ms: performance.now() - t0, depth, nodes: pass.nodes,
+               pool: liveWorkers, probe: probeDepth, probeMs };
+    }
+
+    // Iterative deepening under a node budget - the desktop build's loop, one to
+    // one. It stops before starting a depth whose cost the growth ratio predicts
+    // will not fit, but never before half the budget is spent: on a board where
+    // the tree grows fast that ratio over-predicts and would quit a ply too early
+    // with most of the budget unused.
+    let spent = 0;
+    let costPrev = 0;
+    let costPrev2 = 0;
+    let reached = DEPTH_MIN;
+    let last = null;
+    for (let d = DEPTH_MIN; d <= DEPTH_MAX; d++) {
+      if (reached >= DEPTH_MIN + 2 && costPrev > 0 && costPrev2 > 0 && spent * 2 > nodeBudget) {
+        const ratio = costPrev / costPrev2;
+        const next = costPrev * Math.min(ratio, 32);
+        if (spent + next > nodeBudget * 1.02) break;
       }
-      depth = Math.min(Math.max(DEPTH_MIN, target - costGuard), depthCap);
+      const pass = await runPass(rows, freeCounts, d);
+      last = pass;
+      spent += pass.nodes;
+      costPrev2 = costPrev;
+      costPrev = pass.nodes;
+      reached = d;
+      if (spent >= nodeBudget) break;
     }
-
-    // Longest job first: a direction with more spawn cells has more work, so it
-    // enters the queue before the cheaper ones. With a shared queue this keeps
-    // the tail short without needing a cost estimate per task.
-    const order = [0, 1, 2, 3].filter((d) => (freeCounts[d] | 0) > 0);
-    order.sort((a, b) => freeCounts[b] - freeCounts[a]);
-
-    // Eight tasks per spawn cell: two tile values times four moves. A single
-    // cell is up to a quarter of a second at depth 5, so this is the level of
-    // granularity that lets sixteen workers actually finish together.
-    const jobs = [];
-    for (const d of order) {
-      const n = freeCounts[d] | 0;
-      for (let s = 0; s < n; s++) {
-        for (let tile = 1; tile <= 2; tile++) jobs.push({ d, s, n, tile });
-      }
-    }
-    const total = jobs.length;
-    if (total === 0) return { scores: [-Infinity, -Infinity, -Infinity, -Infinity], ms: 0, depth };
-
-    // One promise and one counter for the whole move instead of a promise per
-    // task: a full move is a hundred-odd tasks, and at eight moves a second the
-    // per-task bookkeeping was visible on the main thread.
-    const values = new Array(total);
-    let arrived = 0;
-    let settleAll = null;
-    const allDone = new Promise((resolve) => { settleAll = resolve; });
-
-    for (let i = 0; i < total; i++) {
-      const job = jobs[i];
-      const id = ++taskSeq;
-      pending.set(id, (v) => {
-        values[i] = v;
-        if (++arrived === total) settleAll();
-      });
-      queue.push({
-        id,
-        msg: {
-          type: 'task', id, rows,
-          dir: job.d, shard: job.s, nShard: job.n, tile: job.tile, depth,
-        },
-      });
-    }
-    pump();
-
-    await allDone;
-
-    const scores = [-Infinity, -Infinity, -Infinity, -Infinity];
-    let k = 0;
-    for (const d of order) {
-      const n = freeCounts[d] | 0;
-      let sum = 0;
-      for (let s = 0; s < n; s++) {
-        let v2 = 0;
-        let v4 = 0;
-        v2 = values[k++] ?? 0;
-        v4 = values[k++] ?? 0;
-        // The search core floors an all-blocked max node at zero, so the same
-        // floor is applied here rather than propagating the sentinel.
-        sum += (0.9 * Math.max(0, v2) + 0.1 * Math.max(0, v4)) / n;
-      }
-      scores[d] = sum;
-    }
-
-    const ms = performance.now() - t0;
-
-    // What the move actually cost on this device. Over budget by a wide margin:
-    // drop a ply next time. Comfortably under: hand one back, down to two plies
-    // above the probe's estimate. That asymmetry is deliberate - the probe is
-    // calibrated on cold tables and therefore reads low, and the measurement is
-    // the only signal that knows the tables are warm.
-    if (ms > SLOW_MS) costGuard = Math.min(2, costGuard + 1);
-    else if (ms < FAST_MS) costGuard = Math.max(0, costGuard - 1);
-
-    return { scores, ms, depth, pool: liveWorkers, probe: probeDepth, probeMs };
+    depth = reached;
+    return { scores: last.scores, ms: performance.now() - t0, depth, nodes: spent, pool: liveWorkers };
   }
 
   // New-game reset. Each worker owns a private transposition table, so the main
@@ -417,7 +404,6 @@
   // clearing once per game also puts every game back on the same depth policy.
   function reset() {
     depth = 4;
-    costGuard = 0;
     probeDepth = 0;
     probeMs = 0;
     movesToProbe = 0;
@@ -448,18 +434,16 @@
     applyMove,
     get depth() { return depth; },
     set depth(v) { depth = Math.max(DEPTH_MIN, Math.min(DEPTH_MAX, v | 0)); },
-    // cap: highest depth the probe (or the fallback ladder) may reach; free /
-    // deep: the crowding thresholds the fallback ladder uses.
-    setTuning(cap, free, deep) {
-      depthCap = Math.max(DEPTH_MIN, Math.min(DEPTH_MAX, cap | 0));
-      if (free !== undefined) endgameFree = Math.max(0, Math.min(15, free | 0));
-      if (deep !== undefined) deepFree = Math.max(0, Math.min(15, deep | 0));
+    // The page's speed dial no longer touches depth: the node budget decides how
+    // much search a move gets, and `setBudget` is the only knob left.
+    setBudget(nodes) {
+      nodeBudget = Math.max(20000, Number(nodes) | 0);
     },
-    get tuning() { return { depthCap, endgameFree, deepFree, costGuard, probeBudget, probeEvery, pruneLeaf }; },
+    get tuning() { return { nodeBudget, probeBudget, probeEvery, pruneLeaf, formation }; },
     workerCount,
     stats() {
       return { workers: liveWorkers, idle: idle.length, queued: queue.length - qhead, depth,
-               costGuard, taskMs, taskCount, probeDepth, probeMs, probeBudget, probeEvery,
+               nodeBudget, taskMs, taskCount, probeDepth, probeMs, probeBudget, probeEvery,
                movesToProbe };
     },
   };

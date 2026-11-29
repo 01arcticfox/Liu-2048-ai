@@ -142,8 +142,11 @@
     // endgame, where a ply costs a few milliseconds; the probe will not ask for
     // it on a wide board, and the measured cost of the last move can still veto
     // one. Append ?cap=5 to the URL for the lighter policy.
+    // Depth is no longer a dial: the engine spends a node budget per move and
+    // plays whatever depth fits, so a slow device plays shallower instead of
+    // freezing. The speed button only changes how fast the tiles slide.
     const engine = window.LiuEngine;
-    if (engine && engine.setTuning) engine.setTuning(6, 3, 3);
+    if (engine && engine.setBudget) engine.setBudget(1500000);
 
     speedBtn.textContent = SPEEDS[speedIdx] + 'x';
     speedBtn.title = t('speedTitle') + ' · ' + SPEEDS[speedIdx] + 'x';
