@@ -100,7 +100,6 @@ struct Options {
     int           fixedDepth = 0;   // > 0: search exactly this depth
     int           hashBits   = 0;   // 0 = pick from the core count
     int           probeBits  = 0;   // 0 = default depth probe cap
-    int           window     = 15;  // highest rank for the current max tile (14 = one tier of lookahead)
     int           probeEvery = 6;   // recompute the depth probe every N moves
     int           maxDepth   = 0;   // 0 = no cap, else hard ceiling on plies
     int           capBoost   = 0;   // added to the free-cell depth caps
@@ -108,7 +107,6 @@ struct Options {
     std::size_t   moveNodes  = 0;       // 0 = probe mode; > 0 = per-move node budget
     int           ttDeep     = 1;   // 1 = accept TT entries searched deeper than asked
     int           perCache   = 0;   // 1 = every worker gets its own table (no sharing)
-    int           ttDirect   = 0;   // 1 = reference table: direct-mapped, overwrite always
     int           ttWays     = 1;   // slots per hash bucket (2 measured no gain)
     int           ttSlack    = 0;   // accept TT entries up to N plies shallower
     int           ph2Free    = 0;   // phase-2 weight set: free-cell threshold (0 = off)
@@ -149,8 +147,6 @@ struct Options {
     int           threads    = defaultThreads();   // search workers
     bool          noIntact   = false; // experiment: drop formation pruning
     int           prune4     = 0;     // 0 = both spawns, N = skip 4-spawn at depth <= N
-    float         hiMergeW   = 0;     // original evaluator; 300,9 re-enables the A/B candidate
-    int           hiRank     = 9;
 };
 
 // Runtime preferences, changed by the number keys while playing
@@ -2105,8 +2101,8 @@ void printUsage() {
         "\n"
 
 
-        "  --budget N      depth-probe budget (default 2^21 = depth ~5.2, 60%% at\n"
-        "                  32768 over 40 games; 2^19 is 3x faster but only 48%%)\n"
+        "  --budget N      depth-probe budget (default 2^21 = depth ~5.2, 60% at\n"
+        "                  32768 over 40 games; 2^19 is 3x faster but only 48%)\n"
         "  --delay MS      AI move interval, 0 = full speed (default 0)\n"
         "  --games N       run N games headless (batch mode)\n"
         "  --seed N        fixed random seed\n"
@@ -2120,9 +2116,8 @@ void printUsage() {
         "  --show          draw the board even when output is redirected\n"
         "  --threads N     search workers, 1-16 (default: every logical core)\n"
         "  --prune4 [N]    skip the 4-spawn branch at depth <= N (default 0 = never)\n"
-        "  --himerge W,T   reward large-tile merges: weight W, rank threshold T (default 300,9)\n"
         "                  non-zero makes play non-reproducible and is not recommended)\n"
-        "  --hash N        transposition table slots = 2^N (default 18 = 4 MB)\n"
+        "  --hash N        transposition table slots = 2^N (default 22 = 64 MB)\n"
         "  --probe N       depth probe may materialise at most 2^N boards\n"
         "  --maxdepth N    hard ceiling on search plies (0 = none)\n"
         "  --endboost P,F  add P plies once free cells <= F (default off)\n"
@@ -2141,6 +2136,7 @@ void printUsage() {
         "  --tddepth D     playout policy depth while training (default 2)\n"
         "  --table FILE    load a learned row table (or where --train writes it)\n"
         "  --depth N       search exactly N plies (0 = solver default)\n"
+        "  --think MS      iterative deepening within MS per move\n"
         "  --selftest      check direction mapping / moves / palette\n"
         "  -h, --help      this help\n");
 }
@@ -2182,26 +2178,18 @@ bool parseArgs(int argc, char** argv, Options& opt) {
         else if (a == "--startpos") { if (i + 1 < argc) opt.startPos = argv[++i]; }
         else if (a == "--snapat")   { std::uint64_t v; if (value(v)) opt.snapAt = (int)v; }
         else if (a == "--snapfile") { if (i + 1 < argc) opt.snapPath = argv[++i]; }
-        else if (a == "--himerge") {
-            const char* c = argv[++i];
-            opt.hiMergeW = std::strtof(c, nullptr);
-            c = std::strchr(c, ',');
-            if (c) opt.hiRank = std::atoi(c + 1);
-        }
         else if (a == "--prune4") {
             std::uint64_t v = 1;
             if (i + 1 < argc) { std::uint64_t t = 0; if (parseU64(argv[i + 1], t)) { v = t; ++i; } }
             opt.prune4 = (int)v;
         }
         else if (a == "--threads")  { std::uint64_t v; if (value(v)) opt.threads = (int)v; }
-        else if (a == "--window")   { std::uint64_t v; if (value(v)) opt.window = (int)v; }
         else if (a == "--probe")    { std::uint64_t v; if (value(v)) opt.probeBits = (int)v; }
         else if (a == "--proberefresh") { std::uint64_t v; if (value(v)) opt.probeEvery = (int)v; }
         else if (a == "--maxdepth") { std::uint64_t v; if (value(v)) opt.maxDepth = (int)v; }
         else if (a == "--nodes")    { std::uint64_t v; if (value(v)) opt.moveNodes = (std::size_t)v; }
         else if (a == "--ttdeep")   opt.ttDeep = 1;
         else if (a == "--ttshallow") opt.ttDeep = 0;
-        else if (a == "--ttdirect")  opt.ttDirect = 1;
         else if (a == "--percache") opt.perCache = 1;
         else if (a == "--ttways")   { std::uint64_t v; if (value(v)) opt.ttWays = (int)v; }
         else if (a == "--ttslack")  { std::uint64_t v; if (value(v)) opt.ttSlack = (int)v; }
@@ -2312,9 +2300,7 @@ int main(int argc, char** argv) {
     solver.setBudget(opt.budget ? opt.budget : autoBudget(nThreads));
     solver.setIgnoreFormation(opt.noIntact);
     solver.setPrune4(opt.prune4);
-    solver.setHiMerge(opt.hiMergeW, opt.hiRank);
     solver.setTtDeep(opt.ttDeep != 0);
-    solver.setWindow(opt.window);
     solver.setTtWays(opt.ttWays);
     solver.setTtSlack(opt.ttSlack);
     if (opt.ph2Free > 0)
@@ -2340,7 +2326,6 @@ int main(int argc, char** argv) {
     // a slightly different game. 2^22 slots = 64 MB, enough for the 2^19 search
     // budget and shared by every worker.
     solver.setCacheBits(opt.hashBits > 0 ? opt.hashBits : 18);
-    solver.setTtDirect(opt.ttDirect != 0);
 
     if (opt.ntMode == 1) return runTrainNT(opt);
     if (opt.ntMode == 2) return runNtAverage(opt);
@@ -2394,12 +2379,9 @@ int main(int argc, char** argv) {
         sv->setBudget(1024);
         sv->setIgnoreFormation(opt.noIntact);
         sv->setPrune4(opt.prune4);
-        sv->setHiMerge(opt.hiMergeW, opt.hiRank);
         sv->setTtDeep(opt.ttDeep != 0);
-        sv->setWindow(opt.window);
         sv->setTtWays(opt.ttWays);
         sv->setTtSlack(opt.ttSlack);
-        sv->setTtDirect(opt.ttDirect != 0);
         if (opt.ph2Free > 0)
             sv->setPhase2(opt.ph2Free, opt.ph2W[0], opt.ph2W[1], opt.ph2W[2], opt.ph2W[3]);
         if (!learned.empty()) sv->importTable(learned.data());

@@ -444,10 +444,14 @@ static void SetupWebView(ICoreWebView2Controller* controller) {
     }
 
     ComPtr<ICoreWebView2_3> wv3;
-    if (SUCCEEDED(g_webview->QueryInterface(IID_PPV_ARGS(&wv3)))) {
-        wv3->SetVirtualHostNameToFolderMapping(
+    const HRESULT qiHr = g_webview->QueryInterface(IID_PPV_ARGS(&wv3));
+    if (FAILED(qiHr)) {
+        LogLine(L"[map] QueryInterface ICoreWebView2_3 failed 0x%08X", (unsigned)qiHr);
+    } else {
+        const HRESULT mapHr = wv3->SetVirtualHostNameToFolderMapping(
             L"game.2048ai", WebDir().c_str(),
             COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+        if (FAILED(mapHr)) LogLine(L"[map] mapping failed 0x%08X dir=%s", (unsigned)mapHr, WebDir().c_str());
     }
 
     EventRegistrationToken token{};
@@ -488,6 +492,20 @@ static void SetupWebView(ICoreWebView2Controller* controller) {
                 return S_OK;
             }).Get(), &token);
 
+    {
+        EventRegistrationToken navToken{};
+        g_webview->add_NavigationCompleted(
+            Callback<ICoreWebView2NavigationCompletedEventHandler>(
+                [](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
+                    BOOL ok = FALSE;
+                    args->get_IsSuccess(&ok);
+                    COREWEBVIEW2_WEB_ERROR_STATUS st = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+                    args->get_WebErrorStatus(&st);
+                    if (!ok) LogLine(L"[nav] failed status=%d (see COREWEBVIEW2_WEB_ERROR_STATUS)", (int)st);
+                    return S_OK;
+                }).Get(), &navToken);
+    }
+
     std::wstring url = L"https://game.2048ai/index.html";
     wchar_t q[256] = {};
     if (GetEnvironmentVariableW(L"G2048_QUERY", q, 256) > 0) {
@@ -504,7 +522,15 @@ static void CreateWebView() {
     ComPtr<CoreWebView2EnvironmentOptions> options =
         Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
     if (options) {
+        // The UI is served from a virtual host that WebView2 maps to a local
+        // folder, so nothing here ever needs the network. A system proxy would
+        // still receive those requests - Chromium routes https://game.2048ai
+        // through it because the host name is not on the proxy bypass list - and
+        // the navigation then fails with CONNECTION_ABORTED, leaving a blank
+        // window on any machine behind a proxy. --no-proxy-server removes the
+        // whole failure mode.
         options->put_AdditionalBrowserArguments(
+            L"--no-proxy-server "
             L"--disable-background-timer-throttling "
             L"--disable-renderer-backgrounding "
             L"--disable-backgrounding-occluded-windows");
@@ -664,8 +690,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     ShowWindow(g_hwnd, SW_SHOW);
     UpdateWindow(g_hwnd);
 
-    g_nPar = std::max(1, (int)std::thread::hardware_concurrency());
-    if (g_nPar > 16) g_nPar = 16;
+    // hardware_concurrency counts logical CPUs, so an eight-core machine asks
+    // for sixteen workers. Sixteen searches on eight cores do not finish a move
+    // sooner: they queue behind each other on the same execution units and
+    // evict each other's transposition tables out of L2. Half the logical count
+    // above eight is the cheap approximation of the physical core count, and it
+    // matches what the browser build does.
+    {
+        const int hw = std::max(1, (int)std::thread::hardware_concurrency());
+        g_nPar = (hw < 8) ? hw : (hw + 1) / 2;
+        if (g_nPar > 16) g_nPar = 16;
+        if (g_nPar < 1) g_nPar = 1;
+    }
     g_pool = std::make_unique<Pool>(g_nPar);
     for (int i = 0; i < g_nPar; ++i) {
         auto sv = std::make_unique<Solver4x4>();
