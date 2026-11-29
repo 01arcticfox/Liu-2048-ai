@@ -103,6 +103,7 @@
   let reqId = 0;
   let pendingSig = null;
   let stuckCounter = 0;
+  let aiShift = 0;         // rank window used for the last request (see localAsk)
 
   const ui = { aiKey: 'idle', dotCls: 'off', dir: null, ms: 0, evalV: null, maxTile: 2, overlay: null };
 
@@ -163,11 +164,27 @@
     const parts = msg.split(' ');
     const id = Number(parts[1]);
     const vals = parts.slice(2).map(Number);
+    // Ranks are 4-bit, so a cell can name at most 32768. Once a 65536 exists the
+    // window slides up and every tile is encoded relative to it (65536 -> 15,
+    // 32768 -> 14), which keeps the search able to plan above 32768 instead of
+    // treating two 32768s as a no-op merge. The worker tables are keyed on the
+    // encoded board, so a shift change resets them.
+    let maxLog = 0;
+    for (let i = 0; i < 16; i++) {
+      const v = vals[i];
+      if (v) maxLog = Math.max(maxLog, Math.round(Math.log2(v)));
+    }
+    const shift = Math.max(0, maxLog - 15);
     const rows = [0, 0, 0, 0];
     for (let i = 0; i < 16; i++) {
       const v = vals[i];
       if (!v) continue;
-      rows[i >> 2] |= Math.round(Math.log2(v)) << ((i & 3) * 4);
+      const rank = Math.min(15, Math.max(1, Math.round(Math.log2(v)) - shift));
+      rows[i >> 2] |= rank << ((i & 3) * 4);
+    }
+    if (shift !== aiShift) {
+      aiShift = shift;
+      if (window.LiuEngine && window.LiuEngine.reset) window.LiuEngine.reset();
     }
     try {
       window.LiuEngine.init();   // never block a move on the pool booting
