@@ -11,7 +11,7 @@
 
 (function (global) {
   const MAX_WORKERS = 16;
-  const VERSION = '14';
+  const VERSION = '15';
   const FORM_W = 0, FORM_T = 9;     // original evaluator; 300,9 re-enables the A/B candidate
   const query = typeof location !== 'undefined' ? new URLSearchParams(location.search) : new URLSearchParams();
 
@@ -28,6 +28,7 @@
   let qhead = 0;                 // index of the next task to hand out
   const idle = [];               // worker indices currently free
   const busy = [];
+  let liveWorkers = 0;      // workers that reported ready and have not died
 
   // Depth per move. Measured on sixteen workers: depth 4 costs 20-30 ms and
   // depth 5 costs 190-400 ms, because a deeper ply has no table entries yet and
@@ -43,9 +44,9 @@
   const DEPTH_MIN = 3;
   const DEPTH_MAX = 7;
 
-  let depthCap = 5;       // ceiling; a sixth ply only when explicitly asked for
-  let endgameFree = 3;    // every direction leaves <= this many cells -> five plies
-  let deepFree = 0;       // ... and <= this many -> six plies (0 disables the rung)
+  let depthCap = 6;       // ceiling; ?cap=N lowers it
+  let endgameFree = 3;    // reserved for the query override below
+  let deepFree = 3;       // every direction down to this many cells -> six plies
 
   // Cost guard. A position can look affordable and still overrun - a long game
   // fills the table with entries for other boards, and the first search after a
@@ -92,14 +93,23 @@
     }
   }
 
+  let onWorkerFailed = null;
+
   function spawnWorker(idx) {
     const w = new Worker('ai-worker.js?v=' + VERSION);
     w.onmessage = (e) => {
       const m = e.data;
       if (m.type === 'ready' || m.type === 'cleared') return;
       if (m.type === 'failed') {
+        // A worker that cannot start must not hold the pool hostage: init()
+        // waits for every worker, so one broken instance used to leave the page
+        // on the single-threaded fallback for the whole session.
         console.error('worker failed:', m.error);
-        if (global.LiuEngine) global.LiuEngine.lastError = m.error;
+        if (global.LiuEngine) {
+          global.LiuEngine.lastError = m.error;
+          global.LiuEngine.failedWorkers = (global.LiuEngine.failedWorkers || 0) + 1;
+        }
+        if (onWorkerFailed) onWorkerFailed();
         return;
       }
       if (m.type === 'result') {
@@ -159,6 +169,12 @@
       return new Promise((resolve) => {
         const n = workerCount();
         let pendingReady = n;
+        let settled = false;
+        onWorkerFailed = () => {
+          if (settled) return;
+          pendingReady -= 1;
+          if (pendingReady === 0) { settled = true; ready = liveWorkers > 0; resolve(liveWorkers); }
+        };
         for (let i = 0; i < n; i++) {
           const w = spawnWorker(i);
           workers.push(w);
@@ -167,9 +183,11 @@
               w.removeEventListener('message', onReady);
               busy[i] = 0;
               idle.push(i);
+              liveWorkers += 1;
               if (--pendingReady === 0) {
-                ready = true;
-                resolve(workers.length);
+                settled = true;
+                ready = liveWorkers > 0;
+                resolve(liveWorkers);
               } else if (global.LiuEngine) {
                 global.LiuEngine.booted = n - pendingReady;
               }
@@ -220,9 +238,12 @@
     if (!ready) {
       // Boot the pool, but never block the first move on it.
       init();
-      const depthNow = Math.max(DEPTH_MIN, depth - 1);
+      // One core cannot afford five plies, but it can afford four: the fallback
+      // plays a real game instead of the depth-3 guess it used to make, which
+      // stalled around 4096.
+      const depthNow = Math.min(Math.max(DEPTH_MIN, depth), 4);
       const scores = evaluateSync(rows, freeCounts, depthNow);
-      return { scores, ms: performance.now() - t0, depth: depthNow, fallback: true };
+      return { scores, ms: performance.now() - t0, depth: depthNow, pool: 0, fallback: true };
     }
 
     // Longest job first: a direction with more spawn cells has more work, so it
@@ -307,15 +328,18 @@
         const n = freeCounts[d] | 0;
         if (n > wideFree) wideFree = n;
       }
-      // Walk the ladder: every rung is gated on a crowding threshold, so a ply
-      // is bought only when the reduced branching factor can pay for it.
-      if (deepFree > 0 && wideFree <= deepFree) depth = Math.min(depthCap, 6);
-      else if (wideFree <= endgameFree)         depth = Math.min(depthCap, 5);
-      else                                      depth = Math.min(depthCap, 4);
+      // A pool of workers buys plies that one thread cannot: five everywhere,
+      // six once every direction has collapsed. With no pool the page falls back
+      // to four, which is what a single thread can hold at interactive speed.
+      let target;
+      if (!ready)                                    target = 4;
+      else if (wideFree <= deepFree)                 target = 6;
+      else                                           target = 5;
+      depth = Math.min(Math.max(DEPTH_MIN, target), depthCap);
       depth = Math.max(DEPTH_MIN, depth - costGuard);
     }
 
-    return { scores, ms, depth };
+    return { scores, ms, depth, pool: liveWorkers };
   }
 
   // New-game reset. Each worker owns a private transposition table, so the main
@@ -359,10 +383,11 @@
       if (free !== undefined) endgameFree = Math.max(0, Math.min(15, free | 0));
       if (deep !== undefined) deepFree = Math.max(0, Math.min(15, deep | 0));
     },
-    get tuning() { return { depthCap, endgameFree, deepFree }; },
+    get tuning() { return { depthCap, endgameFree, deepFree, costGuard }; },
     workerCount,
     stats() {
-      return { workers: workers.length, idle: idle.length, queued: queue.length - qhead, depth, taskMs, taskCount };
+      return { workers: liveWorkers, idle: idle.length, queued: queue.length - qhead, depth,
+               costGuard, taskMs, taskCount };
     },
   };
 })(typeof self !== 'undefined' ? self : this);

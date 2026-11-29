@@ -47,7 +47,7 @@
       rush: '已合成 32768 · 继续冲刺更高分',
       winText: '已经拼出 2¹⁵，继续冲击 2¹⁶？',
       toLight: '切换浅色主题', toDark: '切换深色主题', langTitle: 'Switch to English',
-      speedTitle: 'AI 速度',
+      speedTitle: 'AI 速度', solo: '单线程',
     },
     en: {
       sub: 'Bitboard expectimax · target 2<sup>15</sup> = 32768',
@@ -66,7 +66,7 @@
       rush: '32768 built · pushing for more',
       winText: 'The AI built 2¹⁵ — go for 2¹⁶?',
       toLight: 'Light theme', toDark: 'Dark theme', langTitle: '切换到中文',
-      speedTitle: 'AI speed',
+      speedTitle: 'AI speed', solo: 'single-thread',
     },
   };
 
@@ -105,7 +105,7 @@
   let stuckCounter = 0;
   let aiShift = 0;         // rank window used for the last request (see localAsk)
 
-  const ui = { aiKey: 'idle', dotCls: 'off', dir: null, ms: 0, evalV: null, maxTile: 2, overlay: null };
+  const ui = { aiKey: 'idle', dotCls: 'off', dir: null, ms: 0, depth: 0, pool: null, evalV: null, maxTile: 2, overlay: null };
 
   /* ------------------------------------------------ speed */
   const SPEEDS = [1, 2, 4, 8];
@@ -142,11 +142,12 @@
     // five plies on a wide board is a half-second freeze per move, measured as
     // p95 502 ms against 58 ms with the pessimistic rule.
     // Strength is a property of the position, not of how fast the tiles are
-    // drawn, so the speed dial leaves the ladder alone: five plies once every
-    // direction is down to three cells, four otherwise. Append ?cap=6 to the URL
-    // to allow a sixth ply; the engine's cost guard still prevents a freeze.
+    // drawn, so the speed dial leaves the ladder alone. Six plies is the ceiling,
+    // reached only when every direction is down to three cells; the engine drops
+    // to five on a normal board and to four when no worker pool is available.
+    // Append ?cap=5 to the URL to force the lighter policy.
     const engine = window.LiuEngine;
-    if (engine && engine.setTuning) engine.setTuning(5, 3, 0);
+    if (engine && engine.setTuning) engine.setTuning(6, 3, 3);
 
     speedBtn.textContent = SPEEDS[speedIdx] + 'x';
     speedBtn.title = t('speedTitle') + ' · ' + SPEEDS[speedIdx] + 'x';
@@ -200,7 +201,7 @@
         if (r.scores[d] > bestV) { bestV = r.scores[d]; best = d; }
       }
       if (!(bestV > -1e29)) best = -1;
-      window.__aiRes(id, best, r.scores[0], r.scores[1], r.scores[2], r.scores[3], Math.round(r.ms));
+      window.__aiRes(id, best, r.scores[0], r.scores[1], r.scores[2], r.scores[3], Math.round(r.ms), r.depth, r.pool);
     } catch (err) {
       console.error(err);
       window.__aiRes(id, -1, 0, 0, 0, 0, 0);
@@ -243,9 +244,11 @@
     aiDot.className = 'dot' + (ui.dotCls && ui.dotCls !== 'off' ? ' ' + ui.dotCls : '');
     aiState.parentElement.classList.toggle('busy', ui.dotCls === 'busy');
 
-    aiEval.textContent = ui.evalV == null
-      ? t('evalNone')
-      : t('evalWord') + ' ' + fmtScore(ui.evalV) + (ui.ms ? ' · ' + ui.ms + 'ms' : '');
+    let ev = t('evalWord') + ' ' + (ui.evalV == null ? '—' : fmtScore(ui.evalV));
+    if (ui.depth) ev += ' · d' + ui.depth;
+    if (ui.ms) ev += ' · ' + ui.ms + 'ms';
+    if (ui.pool === 0) ev += ' · ' + t('solo');
+    aiEval.textContent = ui.evalV == null && !ui.depth ? t('evalNone') : ev;
     maxTileEl.textContent = t('maxPrefix') + ' ' + ui.maxTile;
   }
 
@@ -546,6 +549,8 @@
     gameOver = false;
     ui.evalV = null;
     ui.ms = 0;
+    ui.depth = 0;
+    ui.pool = null;
     setAi('idle', 'off');
     renderStatus();
   }
@@ -719,11 +724,15 @@
     return v.toFixed(0);
   }
 
-  window.__aiRes = function (id, dir, s0, s1, s2, s3, ms) {
+  window.__aiRes = function (id, dir, s0, s1, s2, s3, ms, depth, pool) {
     if (id !== reqId) return;
     if (values().join(',') !== pendingSig) return;
 
     ui.ms = ms;
+    // Plies and pool size are the two numbers that explain a weak or a stalled
+    // move, so they belong on the HUD rather than in the console.
+    if (depth !== undefined) ui.depth = depth | 0;
+    if (pool !== undefined && pool !== null) ui.pool = pool | 0;
 
     if (dir < 0) {
       ui.evalV = null;
@@ -997,6 +1006,8 @@
     setAuto(false);
     ui.evalV = null;
     ui.ms = 0;
+    ui.depth = 0;
+    ui.pool = null;
     ui.dir = null;
     spawnRandom();
     spawnRandom();
