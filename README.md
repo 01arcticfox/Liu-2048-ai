@@ -91,6 +91,13 @@ would either crawl early or starve the endgame.
 | five plies, 4-spawn dropped at the last layer | 379 ms | 469 ms | 628 ms |
 | **1.5 M node budget (shipped)** | **31 ms** | **185 ms** | **455 ms** |
 
+The page turns the budget into a three-position strength button, because the
+budget *is* the strength dial: **Balanced** (4 M nodes, five plies all game, the
+default), **Fast** (1.5 M, mostly four plies) and **Rush** (300 k, the floor of one
+pass). The default is deliberately the setting that matches the previous release's
+depth, so a faster gear is something the player chooses - never something a release
+imposes.
+
 Dropping the 4-spawn child at the last expansion layer carries 10% of the
 chance-node probability and about half of the leaf cost, so it multiplies every
 leaf value by exactly 0.9 - and a constant on all leaves cannot reorder root

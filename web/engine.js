@@ -11,7 +11,7 @@
 
 (function (global) {
   const MAX_WORKERS = 16;
-  const VERSION = '18';
+  const VERSION = '19';
   const FORM_W = 0, FORM_T = 9;     // original evaluator; 300,9 re-enables the A/B candidate
   const query = typeof location !== 'undefined' ? new URLSearchParams(location.search) : new URLSearchParams();
 
@@ -46,7 +46,7 @@
   const DEPTH_MIN = 2;
   const DEPTH_MAX = 12;          // the budget stops the climb long before this
 
-  let nodeBudget = 1500000;
+  let nodeBudget = 4000000;
   let pruneLeaf = 1;             // plies from the leaf that still spawn a 4
   let formation = 0;             // the large-tile layout branch cut; measured neutral here
   let probeBudget = 0;           // ?probe=N switches to the probe policy

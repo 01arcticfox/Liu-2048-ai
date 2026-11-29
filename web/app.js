@@ -6,7 +6,8 @@
   const VEC = { 0: [-1, 0], 1: [0, 1], 2: [1, 0], 3: [0, -1] }; // 0 up, 1 right, 2 down, 3 left
   const DIR_GLYPH = { 0: '↑', 1: '→', 2: '↓', 3: '←' };
   const DIR_ROT = { 0: -90, 1: 0, 2: 90, 3: 180 };
-  const STORE = { best: 'b2048.best', lang: 'b2048.lang', theme: 'b2048.theme', speed: 'b2048.speed', save: 'b2048.save' };
+  const STORE = { best: 'b2048.best', lang: 'b2048.lang', theme: 'b2048.theme', speed: 'b2048.speed',
+                  save: 'b2048.save', gear: 'b2048.gear' };
 
   const $ = (sel) => document.querySelector(sel);
 
@@ -26,6 +27,7 @@
   const langBtn = $('#langBtn');
   const themeBtn = $('#themeBtn');
   const speedBtn = $('#speedBtn');
+  const gearBtn = $('#gearBtn');
   const scoreBox = $('#scoreBox');
 
   /* ------------------------------------------------ i18n */
@@ -48,6 +50,7 @@
       winText: '已经拼出 2¹⁵，继续冲击 2¹⁶？',
       toLight: '切换浅色主题', toDark: '切换深色主题', langTitle: 'Switch to English',
       speedTitle: 'AI 速度', solo: '单线程',
+      gearTitle: 'AI 强度 · 每步节点预算', gearStable: '稳', gearFast: '快', gearRush: '极速',
     },
     en: {
       sub: 'Bitboard expectimax · target 2<sup>15</sup> = 32768',
@@ -67,6 +70,7 @@
       winText: 'The AI built 2¹⁵ — go for 2¹⁶?',
       toLight: 'Light theme', toDark: 'Dark theme', langTitle: '切换到中文',
       speedTitle: 'AI speed', solo: 'single-thread',
+      gearTitle: 'AI strength · nodes per move', gearStable: 'Bal', gearFast: 'Fast', gearRush: 'Rush',
     },
   };
 
@@ -107,6 +111,32 @@
 
   const ui = { aiKey: 'idle', dotCls: 'off', dir: null, ms: 0, depth: 0, pool: null, evalV: null, maxTile: 2, overlay: null };
 
+  /* ------------------------------------------------ strength */
+  // The engine spends a fixed node budget per move and plays whatever depth fits,
+  // so this dial is the one that decides how strong - and how slow - the AI is.
+  // Three gears, roughly 2x apart, which is one ply of search at these depths.
+  // Order matters: the first gear is the default, and it is the one that must not
+  // be weaker than the build before the budget policy existed. At 4 M nodes the
+  // engine plays five plies for the whole game - the same depth the previous
+  // release played at a fixed ladder - for p50 299 ms instead of 379 ms. The
+  // faster gears are opt-in: they trade a ply for latency (1.5 M lands mostly on
+  // four plies), and that is a trade the player should choose, not inherit.
+  const GEARS = [
+    { label: 'gearStable', budget: 4000000 },
+    { label: 'gearFast',   budget: 1500000 },
+    { label: 'gearRush',   budget: 300000 },
+  ];
+  let gearIdx = 0;
+
+  function applyGear(save) {
+    const g = GEARS[gearIdx];
+    const engine = window.LiuEngine;
+    if (engine && engine.setBudget) engine.setBudget(g.budget);
+    gearBtn.textContent = t(g.label);
+    gearBtn.title = t('gearTitle') + ' · ' + (g.budget / 1000) + 'k';
+    if (save) localStorage.setItem(STORE.gear, String(gearIdx));
+  }
+
   /* ------------------------------------------------ speed */
   const SPEEDS = [1, 2, 4, 8];
   let speedIdx = 0;
@@ -137,17 +167,8 @@
     // made the strongest-looking setting the weakest player. Depth is a property
     // of the position, not of how fast the tiles are drawn.
     //
-    // The engine now asks its own probe how many plies a position can afford, so
-    // the only dial left here is the ceiling. Seven is reachable in a crowded
-    // endgame, where a ply costs a few milliseconds; the probe will not ask for
-    // it on a wide board, and the measured cost of the last move can still veto
-    // one. Append ?cap=5 to the URL for the lighter policy.
-    // Depth is no longer a dial: the engine spends a node budget per move and
-    // plays whatever depth fits, so a slow device plays shallower instead of
-    // freezing. The speed button only changes how fast the tiles slide.
-    const engine = window.LiuEngine;
-    if (engine && engine.setBudget) engine.setBudget(1500000);
-
+    // Search strength is the other button (see GEARS): it sets the node budget,
+    // which is what decides depth. This one only changes how fast the tiles slide.
     speedBtn.textContent = SPEEDS[speedIdx] + 'x';
     speedBtn.title = t('speedTitle') + ' · ' + SPEEDS[speedIdx] + 'x';
     if (save) localStorage.setItem(STORE.speed, String(speedIdx));
@@ -269,6 +290,7 @@
     langBtn.title = t('langTitle');
     applyTheme();
     applySpeed(false);
+    applyGear(false);
     renderStatus();
     renderOverlay();
   }
@@ -924,6 +946,12 @@
     applyLang();
   });
 
+  gearBtn.addEventListener('click', () => {
+    gearIdx = (gearIdx + 1) % GEARS.length;
+    applyGear(true);
+    toast(t('gearTitle') + ' · ' + t(GEARS[gearIdx].label));
+  });
+
   speedBtn.addEventListener('click', () => {
     speedIdx = (speedIdx + 1) % SPEEDS.length;
     applySpeed(true);
@@ -1022,6 +1050,9 @@
     ? 2
     : Math.min(SPEEDS.length - 1, Math.max(0, Number(savedSpeed) || 0));
   applySpeed(false);
+  const savedGear = localStorage.getItem(STORE.gear);
+  gearIdx = savedGear === null ? 0 : Math.min(GEARS.length - 1, Math.max(0, Number(savedGear) || 0));
+  applyGear(false);
 
   buildGrid();
   layout();
