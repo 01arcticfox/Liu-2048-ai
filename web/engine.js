@@ -6,11 +6,16 @@
 // tail of a move waiting on one worker while the others sit idle, which is
 // exactly the cost that makes a browser build feel slow.
 //
+// The depth policy is the one from the 26 November morning build: one depth per
+// move, raised after a cheap move and lowered after an expensive one, so a phone
+// and a workstation settle at a depth they can afford. The node-budget ladder is
+// still selectable with ?budget=N for measurements, but it is not the default.
+//
 // Kept deliberately dependency free: it is loaded by index.html, by the WebView2
 // host and by the Node benchmark.
 
 (function (global) {
-  const MAX_WORKERS = 16;
+  const MAX_WORKERS = 8;
   const VERSION = '21';
   const FORM_W = 0, FORM_T = 9;     // original evaluator; 300,9 re-enables the A/B candidate
   const query = typeof location !== 'undefined' ? new URLSearchParams(location.search) : new URLSearchParams();
@@ -30,23 +35,24 @@
   const busy = [];
   let liveWorkers = 0;      // workers that reported ready and have not died
 
-  // Depth per move: iterative deepening under a node budget.
+  // Depth per move: the 26 November adaptive controller.
   //
-  // This is the desktop build's default policy, not an idea of mine. Its own
-  // comment explains why the alternative fails in a browser: the depth probe
-  // counts *distinct boards*, so on a mid-density board it asks for a depth whose
-  // expectimax tree is orders of magnitude larger, and a single move can take
-  // seconds. Spending a fixed number of nodes instead costs the same per move
-  // everywhere and puts the whole budget into as many plies as the position fits.
-  //
-  // The nodes are counted by the search core and summed over the pool, so the
-  // number is device independent: a phone and a workstation play the same depths
-  // and differ only in how long they take.
+  // The browser used to pick the next depth from the measured cost of the last
+  // move: cheaper than ~88 ms and it went one ply deeper, slower than ~256 ms
+  // and it gave a ply back. A phone and a workstation therefore play at the
+  // deepest level their own hardware sustains, without a settings screen. A
+  // transposition-table hit makes one move unrealistically cheap, so the depth
+  // can oscillate between four and five; that is the price of the policy and the
+  // reason the node-budget ladder is still kept behind ?budget=N.
   let depth = 4;                 // depth of the last move, for the HUD
-  const DEPTH_MIN = 2;
-  const DEPTH_MAX = 12;          // the budget stops the climb long before this
+  let adaptiveDepth = 4;         // depth chosen for the next move
+  const DEPTH_MIN = 3;
+  const DEPTH_MAX = 5;   // the sixth ply measured 4.5 s with this core; the 26th build lived on four and five
+  const TARGET_MS = 160;
+  let targetMs = TARGET_MS;
 
   let nodeBudget = 4000000;
+  let useBudget = false;         // ?budget=N switches to iterative deepening
   let pruneLeaf = 1;             // plies from the leaf that still spawn a 4
   let formation = 0;             // the large-tile layout branch cut; measured neutral here
   let probeBudget = 0;           // ?probe=N switches to the probe policy
@@ -62,27 +68,27 @@
   const qEveryRaw = query.get('probeevery');
   const qPruneRaw = query.get('prune');
   const qFormRaw = query.get('form');
-  if (qBudgetRaw !== null) nodeBudget = Math.max(20000, Number(qBudgetRaw) | 0);
+  if (qBudgetRaw !== null) { nodeBudget = Math.max(20000, Number(qBudgetRaw) | 0); useBudget = true; }
   if (qProbeRaw !== null) probeBudget = Math.max(0, Math.min(Number(qProbeRaw) | 0, 262144));
   if (qEveryRaw !== null) probeEvery = Math.max(1, Math.min(Number(qEveryRaw) | 0, 40));
   if (qPruneRaw !== null) pruneLeaf = Math.max(0, Math.min(Number(qPruneRaw) | 0, 6));
   if (qFormRaw !== null) formation = Number(qFormRaw) ? 1 : 0;
 
   const forcedDepth = Number(query.get('depth') || 0);
-  if (forcedDepth > 0) depth = Math.max(DEPTH_MIN, Math.min(DEPTH_MAX, forcedDepth | 0));
+  if (forcedDepth > 0) {
+    depth = Math.max(DEPTH_MIN, Math.min(DEPTH_MAX, forcedDepth | 0));
+    adaptiveDepth = depth;
+  }
 
   function workerCount() {
     const forced = Number(query.get('workers') || 0);
-    if (forced > 0) return Math.max(1, Math.min(forced, MAX_WORKERS));
-    // hardwareConcurrency reports logical CPUs, so a 8-core/16-thread laptop
-    // asks for sixteen workers. Sixteen searches on eight cores do not finish a
-    // move sooner: they queue behind each other on the same execution units,
-    // evict each other's transposition tables out of L2, and pay double the
-    // message traffic. Halving above four logical CPUs is the cheap
-    // approximation of the physical core count.
+    if (forced > 0) return Math.max(1, Math.min(forced, 16));
+    // This is the 26 November sizing: one worker per reported core, capped at
+    // eight. Android reports its physical cores here, and halving an eight-core
+    // phone to four workers was measured 16% slower on an 8-core run. Desktop
+    // machines reporting 12-16 logical CPUs are capped at the same eight.
     const hw = navigator.hardwareConcurrency || 4;
-    const cores = hw < 8 ? hw : Math.round(hw / 2);
-    return Math.max(1, Math.min(cores, MAX_WORKERS));
+    return Math.max(1, Math.min(hw, MAX_WORKERS));
   }
 
   // Hands the next queued task to every worker that is free. Called when tasks
@@ -347,7 +353,7 @@
       // One core cannot afford five plies, but it can afford four: the fallback
       // plays a real game instead of the depth-3 guess it used to make, which
       // stalled around 4096.
-      const depthNow = Math.min(Math.max(DEPTH_MIN, depth), 4);
+      const depthNow = Math.min(Math.max(DEPTH_MIN, adaptiveDepth), 4);
       const scores = evaluateSync(rows, freeCounts, depthNow);
       return { scores, ms: performance.now() - t0, depth: depthNow, pool: 0, fallback: true };
     }
@@ -370,32 +376,43 @@
                pool: liveWorkers, probe: probeDepth, probeMs };
     }
 
-    // Iterative deepening under a node budget - the desktop build's loop, one to
-    // one. It stops before starting a depth whose cost the growth ratio predicts
-    // will not fit, but never before half the budget is spent: on a board where
-    // the tree grows fast that ratio over-predicts and would quit a ply too early
-    // with most of the budget unused.
-    let spent = 0;
-    let costPrev = 0;
-    let costPrev2 = 0;
-    let reached = DEPTH_MIN;
-    let last = null;
-    for (let d = DEPTH_MIN; d <= DEPTH_MAX; d++) {
-      if (reached >= DEPTH_MIN + 2 && costPrev > 0 && costPrev2 > 0 && spent * 2 > nodeBudget) {
-        const ratio = costPrev / costPrev2;
-        const next = costPrev * Math.min(ratio, 32);
-        if (spent + next > nodeBudget * 1.02) break;
+    // ?budget=N keeps the iterative-deepening ladder for A/B measurements. It is
+    // not the shipped default any more: the 26 November adaptive policy above is.
+    if (useBudget) {
+      let spent = 0;
+      let costPrev = 0;
+      let costPrev2 = 0;
+      let reached = DEPTH_MIN;
+      let last = null;
+      for (let d = DEPTH_MIN; d <= DEPTH_MAX; d++) {
+        if (reached >= DEPTH_MIN + 2 && costPrev > 0 && costPrev2 > 0 && spent * 2 > nodeBudget) {
+          const ratio = costPrev / costPrev2;
+          const next = costPrev * Math.min(ratio, 32);
+          if (spent + next > nodeBudget * 1.02) break;
+        }
+        const pass = await runPass(rows, freeCounts, d);
+        last = pass;
+        spent += pass.nodes;
+        costPrev2 = costPrev;
+        costPrev = pass.nodes;
+        reached = d;
+        if (spent >= nodeBudget) break;
       }
-      const pass = await runPass(rows, freeCounts, d);
-      last = pass;
-      spent += pass.nodes;
-      costPrev2 = costPrev;
-      costPrev = pass.nodes;
-      reached = d;
-      if (spent >= nodeBudget) break;
+      depth = reached;
+      return { scores: last.scores, ms: performance.now() - t0, depth, nodes: spent, pool: liveWorkers };
     }
-    depth = reached;
-    return { scores: last.scores, ms: performance.now() - t0, depth, nodes: spent, pool: liveWorkers };
+
+    // One pass at the depth chosen for this move. The next depth follows the
+    // measured wall time of this one, as it did on 26 November:
+    // < 0.55 * target asks for another ply, > 1.6 * target gives one back.
+    // The ladder stops at five: the old build could ask for six on a cheap
+    // position, and with the current core that single move measured 4.5 s.
+    const pass = await runPass(rows, freeCounts, adaptiveDepth);
+    const ms = performance.now() - t0;
+    depth = adaptiveDepth;
+    if (ms > targetMs * 1.6 && adaptiveDepth > DEPTH_MIN) adaptiveDepth -= 1;
+    else if (ms < targetMs * 0.55 && adaptiveDepth < DEPTH_MAX) adaptiveDepth += 1;
+    return { scores: pass.scores, ms, depth, nodes: pass.nodes, pool: liveWorkers };
   }
 
   // New-game reset. Each worker owns a private transposition table, so the main
@@ -404,6 +421,7 @@
   // clearing once per game also puts every game back on the same depth policy.
   function reset() {
     depth = 4;
+    adaptiveDepth = 4;
     probeDepth = 0;
     probeMs = 0;
     movesToProbe = 0;
@@ -433,18 +451,28 @@
     freeCounts,
     applyMove,
     get depth() { return depth; },
-    set depth(v) { depth = Math.max(DEPTH_MIN, Math.min(DEPTH_MAX, v | 0)); },
-    // The page's speed dial no longer touches depth: the node budget decides how
-    // much search a move gets, and `setBudget` is the only knob left.
+    set depth(v) {
+      depth = Math.max(DEPTH_MIN, Math.min(DEPTH_MAX, v | 0));
+      adaptiveDepth = depth;
+    },
+    // The strength dial sets how long one move may take on this device. The
+    // controller turns that into a depth between three and five; the animation
+    // speed dial is independent of it.
+    setAdaptiveTarget(ms) {
+      targetMs = Math.max(40, Math.min(1000, Number(ms) | 0));
+    },
+    // Kept for the ?budget=N measurement mode.
     setBudget(nodes) {
       nodeBudget = Math.max(20000, Number(nodes) | 0);
+      useBudget = true;
     },
-    get tuning() { return { nodeBudget, probeBudget, probeEvery, pruneLeaf, formation }; },
+    get tuning() { return { targetMs, adaptiveDepth, useBudget, nodeBudget, probeBudget,
+                            probeEvery, pruneLeaf, formation }; },
     workerCount,
     stats() {
       return { workers: liveWorkers, idle: idle.length, queued: queue.length - qhead, depth,
-               nodeBudget, taskMs, taskCount, probeDepth, probeMs, probeBudget, probeEvery,
-               movesToProbe };
+               adaptiveDepth, targetMs, useBudget, nodeBudget, taskMs, taskCount,
+               probeDepth, probeMs, probeBudget, probeEvery, movesToProbe };
     },
   };
 })(typeof self !== 'undefined' ? self : this);

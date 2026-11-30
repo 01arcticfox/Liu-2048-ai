@@ -20,7 +20,7 @@ Play it in the browser: **https://01arcticfox.github.io/Liu-2048-ai/** - append
 | Build | Path | Search | Speed |
 |---|---|---|---|
 | Desktop console / WebView2 app | `native/` | C++20, up to 16 threads | 46+ moves/s on 16 threads |
-| Browser | `web/` | C++20 compiled to wasm32 + Web Workers, per-cell tasks | see benchmark below |
+| Browser | `web/` | C++20 compiled to wasm32 + Web Workers, per-cell tasks | ~170 ms median per move on 8 workers (adaptive 4/5) |
 
 The desktop app is the strong one. The browser build runs the identical
 algorithm, at a depth the device can afford; it picks its own depth per move so
@@ -73,30 +73,27 @@ off, and uses no positional bias in the evaluator.
 
 The browser build cannot afford the desktop build's depth: one ply costs an order
 of magnitude more there than the previous one, and measured over real games four
-plies cost 53 ms while five cost 726 ms. So it uses the desktop build's *other*
-depth policy, which is also this repository's default for a budget: **iterative
-deepening under a node budget**. A move spends the same number of nodes wherever
-it is played; the depth that fits is whatever the position allows, and a phone and
-a workstation differ only in how long they take.
+plies cost 53 ms while five cost 726 ms. So the browser is back on the **26
+November adaptive policy**: one depth per move, raised after a cheap move and
+lowered after an expensive one, so a phone and a workstation settle at the depth
+their own hardware sustains. The sixth ply is capped off: on this core it once
+measured 4.5 s for a single move.
 
-That makes the budget the only speed knob. At 1.5 M nodes over 220 real moves
-(8 workers): median 31 ms, p90 185 ms, worst 455 ms, playing four plies on an open
-board and five once the board fills - the opposite shape to a fixed depth, which
-would either crawl early or starve the endgame.
+| Configuration (8 workers, 300 real moves, same seed) | p50 | p90 | max | score |
+|---|---|---|---|---|
+| 26 Nov adaptive, 8 workers (reference) | 185 ms | 786 ms | 2,628 ms | 4,400 |
+| 4 M node budget, 4 workers | 299 ms | 568 ms | 1,035 ms | 4,464 |
+| 4 M node budget, 8 workers | 249 ms | 432 ms | 549 ms | 4,536 |
+| **Adaptive 4/5, 8 workers (shipped)** | **168 ms** | **418 ms** | **625 ms** | **4,544** |
 
-| Configuration (8 workers, real games) | p50 | p90 | max |
-|---|---|---|---|
-| four plies, no leaf pruning | 53 ms | 77 ms | 92 ms |
-| five plies, no leaf pruning | 726 ms | 1,081 ms | 1,225 ms |
-| five plies, 4-spawn dropped at the last layer | 379 ms | 469 ms | 628 ms |
-| **1.5 M node budget (shipped)** | **31 ms** | **185 ms** | **455 ms** |
+The short bursts of 10-30 ms moves in the old build were transposition-table hits,
+not extra throughput: it alternated them with second-long plies. Keeping the
+ladder at four and five plies preserves the responsive feel without the tail.
 
-The page turns the budget into a three-position strength button, because the
-budget *is* the strength dial: **Balanced** (4 M nodes, five plies all game, the
-default), **Fast** (1.5 M, mostly four plies) and **Rush** (300 k, the floor of one
-pass). The default is deliberately the setting that matches the previous release's
-depth, so a faster gear is something the player chooses - never something a release
-imposes.
+The page turns the target time into a three-position strength button: **Balanced**
+(160 ms, the 26 November default), **Fast** (80 ms) and **Rush** (40 ms). Animation
+speed is a separate control and never lowers search strength. The node-budget
+ladder remains available as `?budget=N` for measurements.
 
 Dropping the 4-spawn child at the last expansion layer carries 10% of the
 chance-node probability and about half of the leaf cost, so it multiplies every

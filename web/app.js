@@ -50,7 +50,7 @@
       winText: '已经拼出 2¹⁵，继续冲击 2¹⁶？',
       toLight: '切换浅色主题', toDark: '切换深色主题', langTitle: 'Switch to English',
       speedTitle: 'AI 速度', solo: '单线程',
-      gearTitle: 'AI 强度 · 每步节点预算', gearStable: '稳', gearFast: '快', gearRush: '极速',
+      gearTitle: 'AI 强度 · 每步目标耗时', gearStable: '稳', gearFast: '快', gearRush: '极速',
     },
     en: {
       sub: 'Bitboard expectimax · target 2<sup>15</sup> = 32768',
@@ -70,7 +70,7 @@
       winText: 'The AI built 2¹⁵ — go for 2¹⁶?',
       toLight: 'Light theme', toDark: 'Dark theme', langTitle: '切换到中文',
       speedTitle: 'AI speed', solo: 'single-thread',
-      gearTitle: 'AI strength · nodes per move', gearStable: 'Bal', gearFast: 'Fast', gearRush: 'Rush',
+      gearTitle: 'AI strength · target time per move', gearStable: 'Bal', gearFast: 'Fast', gearRush: 'Rush',
     },
   };
 
@@ -112,28 +112,25 @@
   const ui = { aiKey: 'idle', dotCls: 'off', dir: null, ms: 0, depth: 0, pool: null, evalV: null, maxTile: 2, overlay: null };
 
   /* ------------------------------------------------ strength */
-  // The engine spends a fixed node budget per move and plays whatever depth fits,
-  // so this dial is the one that decides how strong - and how slow - the AI is.
-  // Three gears, roughly 2x apart, which is one ply of search at these depths.
-  // Order matters: the first gear is the default, and it is the one that must not
-  // be weaker than the build before the budget policy existed. At 4 M nodes the
-  // engine plays five plies for the whole game - the same depth the previous
-  // release played at a fixed ladder - for p50 299 ms instead of 379 ms. The
-  // faster gears are opt-in: they trade a ply for latency (1.5 M lands mostly on
-  // four plies), and that is a trade the player should choose, not inherit.
+  // The engine is back on the 26 November policy: one fixed depth per move,
+  // raised after a cheap move and lowered after an expensive one. This dial sets
+  // the target wall time that drives that controller. The first gear (160 ms) is
+  // the original default; the faster two trade a ply for latency on slow devices.
+  // Search budget remains available as ?budget=N for measurements, but no dial
+  // silently lowers the strength the way the old speed button did.
   const GEARS = [
-    { label: 'gearStable', budget: 4000000 },
-    { label: 'gearFast',   budget: 1500000 },
-    { label: 'gearRush',   budget: 300000 },
+    { label: 'gearStable', targetMs: 160 },
+    { label: 'gearFast',   targetMs: 80 },
+    { label: 'gearRush',   targetMs: 40 },
   ];
   let gearIdx = 0;
 
   function applyGear(save) {
     const g = GEARS[gearIdx];
     const engine = window.LiuEngine;
-    if (engine && engine.setBudget) engine.setBudget(g.budget);
+    if (engine && engine.setAdaptiveTarget) engine.setAdaptiveTarget(g.targetMs);
     gearBtn.textContent = t(g.label);
-    gearBtn.title = t('gearTitle') + ' · ' + (g.budget / 1000) + 'k';
+    gearBtn.title = t('gearTitle') + ' · ' + g.targetMs + 'ms';
     if (save) localStorage.setItem(STORE.gear, String(gearIdx));
   }
 
