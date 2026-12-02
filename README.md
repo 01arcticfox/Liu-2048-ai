@@ -20,7 +20,7 @@ Play it in the browser: **https://01arcticfox.github.io/Liu-2048-ai/** - append
 | Build | Path | Search | Speed |
 |---|---|---|---|
 | Desktop console / WebView2 app | `native/` | C++20, up to 16 threads | 46+ moves/s on 16 threads |
-| Browser | `web/` | WebAssembly + Web Workers, per-cell tasks | ~380 ms per move on 8 workers (depth 5) |
+| Browser | `web/` | C++20 compiled to wasm32 + Web Workers, per-cell tasks | see benchmark below |
 
 The desktop app is the strong one. The browser build runs the identical
 algorithm, at a depth the device can afford; it picks its own depth per move so
@@ -134,12 +134,12 @@ it on for A/B runs.
   boards it expands asks for three plies on a position where five cost 180 ms.
   `?probe=65536` turns it on. What is shipped is the ladder, a signed cost guard
   that can only take a ply away, and the leaf pruning above.
-- **The WebAssembly source reproduces the shipped binary.** `web/wasm/solver.ts`
-  rebuilds with `npx asc solver.ts -o solver.wasm --optimize --runtime stub
-  --noAssert` and was checked against the previous binary on 3,130 values across
-  random boards and depths 2-4: no differences. The source therefore documents the
-  artifact instead of trailing it, and it carries the two newer exports -
-  `probeDepth` and `setPruneDepth`.
+- **The browser search core is C++, not a TypeScript port.** `web/wasm/solver.cpp`
+  is the console engine's bitboard expectimax, formation cut, 64-bit transposition
+  table and depth probe, compiled straight to wasm32. Compared with the previous
+  AssemblyScript binary on 9,352 shard scores and 23,380 cell scores across random
+  boards and depths 1-4: median relative difference 0, p99 4e-5. A fixed-seed
+  `--depth 4` game went from 25.8 moves/s to 248.1 moves/s (~9.6x).
 - **Evaluation.** Five features per line - free cells, merge potential,
   monotonicity, tile magnitude, and a constant - precomputed into a
   65,536-entry table, summed over the four rows and four columns. Weights:
@@ -206,12 +206,12 @@ native\build-console.bat  # console app  -> build\2048ai.exe
 The WebView2 build expects the SDK in `native/third_party/WebView2`
 (`include/` and `x64/WebView2Loader.dll.lib`).
 
-Browser search core:
+Browser search core (C++ -> wasm32; `zig` on PATH, or set `ZIG=/path/to/zig`):
 
 ```
 cd web/wasm
-npm install assemblyscript
-npx asc solver.ts -o solver.wasm --optimize --runtime stub --noAssert
+./build.sh          # Windows: build.bat
+# prints the SHA-256 of solver.wasm
 ```
 
 Headless benchmark for the WebAssembly core (plays real games, prints hit rate

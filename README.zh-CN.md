@@ -128,9 +128,10 @@ WebView2 运行时。
 一个对自己负数诚实的预算会在“5 层只花 180ms”的局面上只要求 3 层。想看这条曲线的复现：
 `?probe=65536`。同时新增 `setPruneDepth(n)`，用来决定最后几层不出 4。
 
-`web/wasm/solver.ts` 现在能复现发布出来的二进制：`npx asc solver.ts -o solver.wasm
---optimize --runtime stub --noAssert`，并与上一版二进制在随机局面、深度 2-4 上比了 3,130 个
-数值，**零差异**。源码不再落后于产物。
+网页搜索核现在**直接由 C++ 编译**：`web/wasm/solver.cpp` 就是控制台版的位棋盘 expectimax、
+formation 剪枝、64 位置换表和深度探测器，用 zig 的 clang 前端编成 wasm32，没有 AssemblyScript
+转译层。与上一版二进制在随机局面、深度 1-4 上比了 9,352 个分片分值、23,380 个单元格分值：
+相对误差中位数 0、p99 为 4e-5。同一种子 `--depth 4` 整局从 25.8 步/秒提升到 248.1 步/秒（约 9.6 倍）。
 
 ## 网页版用法
 
@@ -156,12 +157,12 @@ native\build-console.bat  # 控制台版  -> build\2048ai.exe
 WebView2 版需要把 SDK 放到 `native/third_party/WebView2`（含 `include/` 与
 `x64/WebView2Loader.dll.lib`）。
 
-网页搜索内核：
+网页搜索内核（C++ → wasm32，需要 PATH 里有 `zig`，或设置 `ZIG=/path/to/zig`）：
 
 ```
 cd web/wasm
-npm install assemblyscript
-npx asc solver.ts -o solver.wasm --optimize --runtime stub --noAssert
+./build.sh          # Windows 用 build.bat
+# 输出 solver.wasm 的 SHA-256
 ```
 
 无人值守基准（真的打完整局，打印命中率与速度）：
