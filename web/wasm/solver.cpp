@@ -1,12 +1,12 @@
-// 2048 search core - native C++ port of console/solver/Solver4x4.h.
+// 2048 expectimax search core.
 //
-// This file IS the browser engine's algorithm. There is no TypeScript / AssemblyScript
-// translation layer: every move, evaluation, transposition-table probe, formation
-// cut and depth probe is the same C++ code the console build runs, compiled straight
-// to wasm32 with clang (zig c++). The JS files only dispatch tasks to workers.
+// Implements board moves, evaluation, transposition lookup, formation pruning
+// and the depth probe for the WebAssembly build. Derived from the desktop
+// engine's solver/Solver4x4.h. JavaScript workers submit root tasks and consume
+// the returned scores; no search logic lives in JavaScript.
 //
 // Board layout: one 64-bit word, four 16-bit rows of four 4-bit tile ranks.
-// The top row lives in the high 16 bits, matching Solver4x4::encode().
+// The top row occupies the high 16 bits, as in Solver4x4::encode().
 //
 // Build:
 //   zig c++ -target wasm32-freestanding -O3 -fno-exceptions -fno-rtti \
@@ -30,7 +30,7 @@ static constexpr u32 LINE_COUNT = 1u << 16;
 static constexpr int MIN_RANK   = 9;
 static constexpr int TT_MAX_BITS = 18;              // 2^18 * 16B = 4 MB per worker
 static constexpr int BFS_HALF_MAX = 1 << 17;        // 2 * 131072 * 8B = 2 MB
-static constexpr int FORM_SLOTS   = 32;             // formation cache kept for ABI parity
+static constexpr int FORM_SLOTS   = 32;             // depth cap for root-task entry points
 
 static constexpr u64 FORMATIONS[24] = {
     0x00000000ff00fff0ULL, 0x0fff00ff00000000ULL, 0x0000000f00ff00ffULL, 0xff00ff00f0000000ULL,
@@ -59,7 +59,7 @@ static int   hiRank = 9;
 static float wDup = 0.0f;
 static int   dupRank = 9;
 static int   pruneDepth = 0;        // keep the 4-spawn at depth <= pruneDepth
-static bool  formationOn = true;    // AssemblyScript default; engine.js turns it off
+static bool  formationOn = true;    // enabled by default; the host may disable it
 
 struct Slot {
     u64 key;
@@ -109,8 +109,8 @@ static inline u64 encodeRows(u32 r0, u32 r1, u32 r2, u32 r3) {
            ((u64)(r2 & 0xFFFFu) << 16) | (u64)(r3 & 0xFFFFu);
 }
 
-// Slide one 4-cell line left. Rank 15 + rank 15 saturates at 15, as in the
-// native moveLine(); a 4-bit word cannot hold rank 16.
+// Slide one 4-cell line toward the high nibble. Rank 15 + rank 15 saturates at
+// 15, matching the desktop moveLine(); a 4-bit word cannot hold rank 16.
 static void moveLine(u8* line) {
     int furthest = 4;
     bool merged = false;
@@ -133,11 +133,9 @@ static void moveLine(u8* line) {
 }
 
 static void buildMoveTable() {
-    // The console solver mirrors the board left/right (see kSolverToUi in
-    // main.cpp), so its moveLine() compacts toward the HIGH nibble while the
-    // web build's rows are not mirrored. Generate both directions here and
-    // store them in web order: low 16 bits = toward cell 0 (left), high 16
-    // bits = toward cell 3 (right).
+    // The desktop encoding mirrors columns, so its moveLine() compacts toward
+    // the high nibble. Generate both slide directions here: the low word holds
+    // the slide toward cell 0, the high word the slide toward cell 3.
     static u16 slideHigh[LINE_COUNT];
     static float gainHigh[LINE_COUNT];
     for (u32 row = 0; row < LINE_COUNT; ++row) {
@@ -178,8 +176,8 @@ static void buildPowTables() {
     g_powSum[0] = 0; g_powMono[0] = 0;
     for (int r = 1; r < 16; ++r) {
         const float f = (float)r;
-        // Native defaults: pow(r, 3.5) = r^3 * sqrt(r), pow(r, 4.0) = r^4.
-        // There is no setShape() in the browser ABI, so no general powf is needed.
+        // Fixed magnitude exponents of the shipped evaluator:
+        // pow(r, 3.5) = r^3 * sqrt(r), pow(r, 4.0) = r^4.
         g_powSum[r]  = f * f * f * __builtin_sqrtf(f);
         g_powMono[r] = f * f * f * f;
     }
@@ -438,7 +436,7 @@ static inline float maxNode(u64 board, int depth, const Formation& f, float prob
     ++g_nodes;
     const Moves m = getMoves(board);
     const u64 arr[4] = { m.up, m.right, m.down, m.left };
-    float best = 0.0f;                       // web build floors an all-blocked node at zero
+    float best = 0.0f;                       // a fully blocked max node scores zero
     for (int k = 0; k < 4; ++k) {
         const u64 nb = arr[k];
         if (nb == board) continue;
@@ -490,9 +488,9 @@ static bool rootDirAllowed(u64 board, int dir, u64 moved) {
     return intact(f, moved);
 }
 
-// The JS side numbers empty cells in row-major order (0 = top-left); the
-// bitboard numbers them from the low nibble (0 = bottom-right). Translate the
-// shard index so per-task scores match the AssemblyScript ABI exactly.
+// The exported ABI numbers empty cells in row-major order (0 = top-left),
+// while the bitboard numbers them from the low nibble (0 = bottom-right).
+// Map the shard index before spawning a tile.
 static inline int emptyCellAt(u64 board, int index) {
     const u64 mask = emptyPos(board);
     int seen = 0;
@@ -507,9 +505,8 @@ static inline int emptyCellAt(u64 board, int index) {
 
 // ---------------------------------------------------------------- depth probe
 //
-// Native Solver4x4::bfsExpand(): breadth-first growth of distinct boards,
-// deduplicated with a two-pass 16-bit radix sort. The formation cut is applied
-// to children when it is enabled, exactly as in the desktop build.
+// Breadth-first growth of distinct boards, deduplicated with an open-addressed
+// set. Formation pruning is applied to children when it is enabled.
 
 static inline u64 probeHash(u64 b) {
     u64 h = b * 0x9E3779B97F4A7C15ULL;
@@ -688,8 +685,8 @@ EXPORT(scoreShard) float scoreShard(u32 r0, u32 r1, u32 r2, u32 r3,
     const u64 tile = 1ULL << (4 * (unsigned)cell);
     const float w2 = 0.9f / (float)nShard;
     const float w4 = 0.1f / (float)nShard;
-    // The root chance node always keeps both spawn values; the 4-spawn prune
-    // applies below the root only, exactly as in the AssemblyScript build.
+    // The root chance node retains both spawn values; the 4-spawn prune
+    // applies below the root only.
     return w2 * maxNode(moved | tile, depth, f, w2) +
            w4 * maxNode(moved | (tile << 1), depth, f, w4);
 }
