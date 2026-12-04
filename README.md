@@ -150,7 +150,10 @@ it on for A/B runs.
 - **Depth.** A breadth-first probe counts distinct boards under a node budget
   and returns the number of layers that fit. Counting distinct boards is much
   cheaper than counting tree nodes, and it tracks the position: a crowded board
-  gets a deeper search than a wide-open one.
+  gets a deeper search than a wide-open one. The optional `--moveceil N` puts a
+  hard ceiling on one move: an aborted depth is discarded and retried one ply
+  lower instead of being averaged. Measured on two seeds to 16384 it changed
+  score by at most 28 points (noise) and time by -2% to +4%, so it stays opt-in.
 - **Parallelism.** The root chance node is cut into one task per (direction,
   spawn cell) - about 40 short tasks - and handed to a persistent worker pool.
   Uneven four-way slices used to leave cores idle; per-cell tasks keep all of

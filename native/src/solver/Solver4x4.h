@@ -113,6 +113,15 @@ public:
 
 	void newGame()      { std::lock_guard<std::mutex> lk(m_mutex); cacheClear(); }
 
+	// Cap the work of the next search call at `nodes` nodes and arm the abort
+	// flag; 0 disarms it. The limit is relative to this instance's current
+	// counter, so the host can arm it per shard without resetting the profile.
+	void setNodeLimit(std::size_t nodes) {
+		m_nodeLimit = nodes ? (m_prof.searchNodes + nodes) : 0;
+		m_aborted   = false;
+	}
+	bool aborted() const { return m_aborted; }
+
 	void resetProfile() { m_prof = Profile{}; }
 	Profile profile() const { return m_prof; }
 	// Record a depth the host picked by itself (node-budget mode), so the reported
@@ -415,7 +424,8 @@ public:
 		const double t0 = nowMs();
 		const float v = expectShard(arr[dir], d8, f, shard, nShards);
 		m_prof.searchMs += nowMs() - t0;
-		return v;
+		// A partial slice is not a score: the host must retry at a lower depth.
+		return m_aborted ? INVALID_SCORE : v;
 	}
 
 	float evaluateBoard(const BoardMatrix& board) {
@@ -1083,6 +1093,13 @@ private:
 		return depth;
 	}
 
+	// Hard per-search ceiling. The caller arms it immediately before one shard;
+	// it is deliberately per-instance, so a worker cannot be cut off by another
+	// worker's schedule. A partial tree is never stored in the TT and the caller
+	// discards the whole depth when aborted.
+	std::size_t m_nodeLimit = 0;
+	bool  m_aborted    = false;
+
 	bool m_ignoreFormation = false;
 	int   m_pruneDepth  = 0;
 	bool  m_ttDeep      = true;
@@ -1095,6 +1112,10 @@ private:
 	__forceinline float expectNode(uint64_t board, uint8_t depth, const Formation& f,
 	                               float prob) {
 		++m_prof.searchNodes;
+		if (m_nodeLimit && m_prof.searchNodes >= m_nodeLimit) {
+			m_aborted = true;
+			return 0.0f;
+		}
 		if (depth == 0) return evaluate(board);
 
 		float cached = 0;
@@ -1122,6 +1143,10 @@ private:
 			if (!skip4) score += w4 * maxNode(board | (tile << 1), depth, nf, prob * w4);
 		}
 
+		// A subtree that hit the ceiling returned zero, so this is a partial sum.
+		// Storing it would poison later queries with a value that was never
+		// computed; the caller discards the whole depth instead.
+		if (m_aborted) return score;
 		cacheInsert(board, depth, score);
 		return score;
 	}

@@ -39,6 +39,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <numeric>
 #include <string>
 #include <thread>
@@ -95,6 +98,7 @@ struct Options {
     bool          selftest = false;
     bool          manual   = false;
     bool          show     = false;
+    bool          logEnabled = false;
     int           lang     = 0;   // 0 = Chinese, 1 = English
     int           theme    = 0;   // 0 = warm, 1 = blue
     int           fixedDepth = 0;   // > 0: search exactly this depth
@@ -105,6 +109,7 @@ struct Options {
     int           capBoost   = 0;   // added to the free-cell depth caps
     int           dangerDepth = 0;  // > 0: minimum depth at <= 2 free cells
     std::size_t   moveNodes  = 0;       // 0 = probe mode; > 0 = per-move node budget
+    std::size_t   moveCeil   = 0;       // hard per-move node ceiling, 0 = off (opt-in)
     int           ttDeep     = 1;   // 1 = accept TT entries searched deeper than asked
     int           perCache   = 0;   // 1 = every worker gets its own table (no sharing)
     int           ttWays     = 1;   // slots per hash bucket (2 measured no gain)
@@ -430,6 +435,8 @@ struct Strings {
     const char* idleHint;
     const char* keysA;
     const char* keysB;
+    const char* logOn;
+    const char* logOff;
     const char* langName;
 };
 
@@ -440,6 +447,7 @@ const Strings kStrings[2] = {
      "按 1 让 AI 开始，或直接按方向键自己走",
      " 1 开始AI  2 手动开局  3 中/EN  4 主题  5 速度",
      " 方向键/WASD 走子   空格 切换 AI   Q 退出",
+     "6 日志：开启", "6 日志：关闭",
      "中文"},
     {"liu 2048ai·Console", " Ready ", " AI auto ", " Manual ", " No moves ", " Stopped ",
      "Score %s", "Best %s", "Moves %s", "moves/s",
@@ -447,6 +455,7 @@ const Strings kStrings[2] = {
      "Press 1 to start the AI, or just use the arrow keys",
      " 1 start-AI  2 manual  3 中/EN  4 theme  5 speed",
      " Arrows/WASD move   SPACE toggle AI   Q quit",
+     "6 Log: ON", "6 Log: OFF",
      "English"},
 };
 
@@ -655,6 +664,7 @@ struct Engine {
     int capBoost   = 0;   // added to every free-cell depth cap (see chooseMove)
     int dangerDepth = 0;  // > 0: minimum depth once <= 2 cells are free
     std::size_t moveNodes = 0;  // > 0: nodes to spend per move (iterative deepening)
+    std::size_t moveCeil  = 0;  // hard ceiling per move, 0 = off
     bool noshard   = false; // score each direction whole instead of per spawn cell
     int  endBoost  = 0;     // extra plies once free cells <= endFree
     int  endFree   = 3;
@@ -662,8 +672,8 @@ struct Engine {
 
 Engine engineOf(const Options& opt) {
     return Engine{opt.fixedDepth, opt.threads, opt.probeEvery, opt.maxDepth,
-                  opt.capBoost, opt.dangerDepth, opt.moveNodes, opt.noshard,
-                  opt.endBoost, opt.endFree};
+                  opt.capBoost, opt.dangerDepth, opt.moveNodes, opt.moveCeil,
+                  opt.noshard, opt.endBoost, opt.endFree};
 }
 
 // Depth costs ~4x per extra ply, so the affordable budget used to scale with the
@@ -793,6 +803,11 @@ struct Workers {
         main->resetProfile();
         for (const auto& sv : extra) sv->resetProfile();
     }
+    void newGame(bool perCache) {
+        main->newGame();
+        if (perCache)
+            for (const auto& sv : extra) sv->newGame();
+    }
     // Total search nodes over all workers; used as the currency of the per-move
     // node budget, which does not care how the work was split.
     std::size_t nodes() const {
@@ -823,7 +838,9 @@ Choice chooseMove(Workers& w, const Board& b, const Engine& eng, DepthCache& dc)
     const bool single = eng.noshard;
 
     // Score all four directions at a given depth, handing the spawn cells to the
-    // workers as they become free.
+    // workers as they become free. Returns false when a shard hit the hard node
+    // ceiling: a partial sum is not a score and must never be compared with a
+    // complete depth.
     float sc[4] = {Solver4x4::INVALID_SCORE, Solver4x4::INVALID_SCORE,
                    Solver4x4::INVALID_SCORE, Solver4x4::INVALID_SCORE};
 
@@ -838,10 +855,15 @@ Choice chooseMove(Workers& w, const Board& b, const Engine& eng, DepthCache& dc)
     }
     if (nTasks > 60) nTasks = 60;       // 4 directions x 15 spawn cells at most
 
-    auto scoreAtDepth = [&](int depth) {
-        if (nTasks == 0) return;
+    auto scoreAtDepth = [&](int depth, bool capped) -> bool {
+        if (nTasks == 0) return true;
         float part[64] = {0};
         std::atomic<int> next{0};
+
+        // Every shard gets the same slice of the ceiling, so the abort point is
+        // a property of the position, not of thread scheduling.
+        const std::size_t perShard = (capped && eng.moveCeil)
+            ? std::max<std::size_t>(eng.moveCeil / (std::size_t)nTasks, 200000) : 0;
 
         auto work = [&](int tid) {
             Solver4x4& sv = (tid == 0) ? pool0 : *w.extra[static_cast<std::size_t>(tid - 1)];
@@ -851,6 +873,7 @@ Choice chooseMove(Workers& w, const Board& b, const Engine& eng, DepthCache& dc)
                 int d = 0;
                 while (d < 3 && offTask[d + 1] <= id) ++d;
                 const int sh = id - offTask[d];
+                sv.setNodeLimit(perShard);
                 part[id] = sv.scoreDirectionShard(mat, d, depth, sh, nSpawn[d]);
             }
         };
@@ -858,6 +881,7 @@ Choice chooseMove(Workers& w, const Board& b, const Engine& eng, DepthCache& dc)
         poolFor(workers)->run(work);
 
         for (int d = 0; d < 4; ++d) sc[d] = Solver4x4::INVALID_SCORE;
+        bool complete = true;
         for (int d = 0; d < 4; ++d) {
             if (nSpawn[d] == 0) continue;
             bool ok = true;
@@ -868,11 +892,26 @@ Choice chooseMove(Workers& w, const Board& b, const Engine& eng, DepthCache& dc)
                 sum += v;
             }
             if (ok) sc[d] = sum;
+            else complete = false;
         }
         scored.clear();
         for (int d = 0; d < 4; ++d) {
             const bool ok = sc[d] > -1e29f;
             scored.push_back({d, sc[d], ok, ok});
+        }
+        return complete;
+    };
+
+    // A depth is a guess about tree size until it is searched. When the ceiling
+    // trips, step down and retry rather than accept a biased partial tree. At
+    // the floor the search runs uncapped for this one move so a legal move is
+    // always available.
+    auto searchBest = [&](int depth) {
+        int d = std::max(2, depth);
+        for (;;) {
+            if (scoreAtDepth(d, true)) return d;
+            if (d <= 2) { scoreAtDepth(2, false); return 2; }
+            d = std::max(2, (d * 2) / 3);
         }
     };
 
@@ -891,7 +930,7 @@ Choice chooseMove(Workers& w, const Board& b, const Engine& eng, DepthCache& dc)
     // budget is gone costs the same per move everywhere and spends the whole
     // budget on as many plies as fit at that position.
     if (eng.fixedDepth > 0) {
-        scoreAtDepth(std::min(eng.fixedDepth, 14));
+        searchBest(std::min(eng.fixedDepth, 14));
     } else if (eng.moveNodes == 0) {
         int depth = pool0.searchDepth(mat);
         // Crowded boards are where every game is decided, and there the tree is
@@ -903,7 +942,7 @@ Choice chooseMove(Workers& w, const Board& b, const Engine& eng, DepthCache& dc)
         dc.atMove = b.moves;
         dc.free0  = freeCount;
         if (eng.maxDepth > 0) depth = std::min(depth, eng.maxDepth);
-        scoreAtDepth(depth);
+        searchBest(depth);
     } else {
         const std::size_t budget = eng.moveNodes;
         std::size_t costPrev = 0, costPrev2 = 0, spent = 0;
@@ -919,7 +958,7 @@ Choice chooseMove(Workers& w, const Board& b, const Engine& eng, DepthCache& dc)
                 if ((double)spent + next > (double)budget * 1.02) break;
             }
             const std::size_t before = w.nodes();
-            scoreAtDepth(d);
+            searchBest(d);
             const std::size_t cost = w.nodes() - before;
             spent += cost;
             costPrev2 = costPrev;
@@ -1024,7 +1063,7 @@ void appendTile(std::string& out, int theme, int v, int y, int width, int height
 }
 
 std::string renderFrame(const Session& s, const Prefs& prefs, const Options& opt,
-                        const TermInfo& t, bool first) {
+                        const TermInfo& t, bool first, bool loggingEnabled) {
     const Layout L = currentLayout(t);
     const Theme& th = kThemes[std::clamp(prefs.theme, 0, 1)];
     const Strings& S = str(prefs.lang);
@@ -1144,7 +1183,8 @@ std::string renderFrame(const Session& s, const Prefs& prefs, const Options& opt
 
     // ---- key hints
     out += paintText(S.keysA, th.dim, color) + "\x1b[K\n";
-    out += paintText(S.keysB, th.dim, color) + "\x1b[K\n";
+    out += paintText(std::string(S.keysB) + "   " +
+                     (loggingEnabled ? S.logOn : S.logOff), th.dim, color) + "\x1b[K\n";
 
     out += "\x1b[J";
     return out;
@@ -1169,7 +1209,7 @@ struct GameResult {
 
 enum class Key {
     None, Up, Right, Down, Left, Space, Restart, RestartManual,
-    Lang, Theme, Speed, Enter, Quit
+    Lang, Theme, Speed, ToggleLog, Enter, Quit
 };
 
 Key decodeKey(int k) {
@@ -1193,6 +1233,7 @@ Key decodeKey(int k) {
         case '3':           return Key::Lang;
         case '4':           return Key::Theme;
         case '5':           return Key::Speed;
+        case '6':           return Key::ToggleLog;
         case 'r': case 'R': return Key::Restart;
         case '\r': case '\n': return Key::Enter;
         case 'q': case 'Q': case 27: return Key::Quit;
@@ -1215,6 +1256,125 @@ std::uint64_t freshSeed() {
         std::chrono::high_resolution_clock::now().time_since_epoch().count());
 }
 
+std::filesystem::path executableDirectory() {
+#if defined(_WIN32)
+    std::vector<wchar_t> path(32768);
+    const DWORD length = GetModuleFileNameW(nullptr, path.data(), (DWORD)path.size());
+    if (length == 0 || length >= path.size()) return {};
+    return std::filesystem::path(std::wstring(path.data(), length)).parent_path();
+#else
+    std::vector<char> path(4096);
+    const ssize_t length = readlink("/proc/self/exe", path.data(), path.size());
+    if (length <= 0 || static_cast<std::size_t>(length) >= path.size()) return {};
+    return std::filesystem::path(std::string(path.data(), static_cast<std::size_t>(length)))
+        .parent_path();
+#endif
+}
+
+class GameLog {
+public:
+    bool begin(int game) {
+        finish();
+        m_path.clear();
+        m_game = game;
+        m_gameActive = true;
+        m_reportedFailure = false;
+        if (!m_enabled) return true;
+        return createFile();
+    }
+
+    bool enabled() const { return m_enabled; }
+
+    bool setEnabled(bool enabled) {
+        if (m_enabled == enabled) return true;
+        m_enabled = enabled;
+        if (!m_enabled) {
+            closeFile();
+            return true;
+        }
+        if (!m_gameActive) return true;
+        if (m_path.empty()) return createFile();
+        m_file.clear();
+        m_file.open(m_path, std::ios::out | std::ios::app);
+        return static_cast<bool>(m_file);
+    }
+
+    void record(int move, int direction, long long score, const Board& board) {
+        static constexpr const char* directions[] = {"↑", "→", "↓", "←"};
+        if (!m_enabled || !m_file || direction < 0 || direction >= 4) return;
+
+        m_file << move << ',' << directions[direction] << ',' << score << ',';
+        for (int r = 0; r < kN; ++r) {
+            if (r != 0) m_file << '|';
+            for (int c = 0; c < kN; ++c) {
+                if (c != 0) m_file << ' ';
+                m_file << board.c[r][c];
+            }
+        }
+        m_file << '\n';
+        m_file.flush();
+        if (!m_file && !m_reportedFailure) {
+            std::fprintf(stderr, "warning: failed to write game log\n");
+            m_reportedFailure = true;
+        }
+    }
+
+    void finish() {
+        closeFile();
+        m_gameActive = false;
+    }
+
+private:
+    bool createFile() {
+
+        const auto directory = executableDirectory();
+        if (directory.empty()) return false;
+
+        const auto now = std::chrono::system_clock::now();
+        const std::time_t time = std::chrono::system_clock::to_time_t(now);
+        std::tm local{};
+#if defined(_WIN32)
+        if (localtime_s(&local, &time) != 0) return false;
+        const unsigned long processId = GetCurrentProcessId();
+#else
+        if (!localtime_r(&time, &local)) return false;
+        const unsigned long processId = static_cast<unsigned long>(getpid());
+#endif
+        char timestamp[32]{};
+        if (std::strftime(timestamp, sizeof(timestamp), "%Y%m%d_%H%M%S", &local) == 0)
+            return false;
+        const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(
+            now.time_since_epoch()).count() % 1000;
+        char filename[128]{};
+        std::snprintf(filename, sizeof(filename), "2048ai_%s_%03lld_p%lu_game_%03d.csv",
+                      timestamp, static_cast<long long>(millis), processId, m_game);
+        m_file.clear();
+        const auto path = directory / filename;
+        m_file.open(path, std::ios::out | std::ios::trunc);
+        if (!m_file) return false;
+        m_path = path;
+
+        m_file << "move,direction,score,board\n";
+        m_file.flush();
+        m_reportedFailure = false;
+        return static_cast<bool>(m_file);
+    }
+
+    void closeFile() {
+        if (m_file.is_open()) {
+            m_file.flush();
+            m_file.close();
+        }
+    }
+
+    std::ofstream m_file;
+    std::filesystem::path m_path;
+    int m_game = 0;
+    bool m_enabled = true;
+    bool m_gameActive = false;
+    bool m_reportedFailure = false;
+};
+
 // ---------------------------------------------------------------- interactive
 int runInteractive(Workers& workers, const Options& opt) {
     Prefs prefs;
@@ -1232,6 +1392,28 @@ int runInteractive(Workers& workers, const Options& opt) {
     bool dirty = true;
     bool first = true;
     bool quit = false;
+    bool cacheCleared = false;
+
+    auto clearGameCache = [&] {
+        if (!cacheCleared) {
+            workers.newGame(opt.perCache != 0);
+            cacheCleared = true;
+        }
+    };
+    GameLog gameLog;
+    gameLog.setEnabled(opt.logEnabled);
+    int gameNumber = 0;
+
+    auto beginGame = [&] {
+        clearGameCache();
+        cacheCleared = false;
+        if (!gameLog.begin(++gameNumber) && gameLog.enabled())
+            std::fprintf(stderr, "warning: cannot create game log beside executable\n");
+    };
+    auto finishGame = [&] {
+        gameLog.finish();
+        clearGameCache();
+    };
 
     auto refreshHint = [&] {
         if (s.over) return;
@@ -1240,12 +1422,11 @@ int runInteractive(Workers& workers, const Options& opt) {
         s.lastScore = c.score;
     };
     auto doRestart = [&](bool autoMode) {
-        // A fresh table per game: entries from the previous run are all for boards
-        // that no longer exist and only steal slots from this game.
-        workers.main->newGame();
+        finishGame();
         s.restart(opt.seed ? opt.seed : freshSeed());
         s.started = true;
         s.autoPlay = autoMode;
+        beginGame();
         start = std::chrono::steady_clock::now();
         lastAi = start;
         if (!s.autoPlay) refreshHint();
@@ -1277,8 +1458,16 @@ int runInteractive(Workers& workers, const Options& opt) {
                 dirty = true;
                 continue;
             }
+            if (k == Key::ToggleLog) {
+                const bool enabled = !gameLog.enabled();
+                if (!gameLog.setEnabled(enabled) && enabled)
+                    std::fprintf(stderr, "warning: cannot open game log beside executable\n");
+                dirty = true;
+                continue;
+            }
             if (k == Key::Space && !s.over) {
                 if (!s.started) {
+                    beginGame();
                     s.started = true;
                     s.autoPlay = true;
                     start = std::chrono::steady_clock::now();
@@ -1293,6 +1482,7 @@ int runInteractive(Workers& workers, const Options& opt) {
             const int d = dirOfKey(k);
             if (d >= 0 && !s.over) {
                 if (!s.started) {     // first arrow press starts the game by hand
+                    beginGame();
                     s.started = true;
                     start = std::chrono::steady_clock::now();
                 }
@@ -1302,6 +1492,7 @@ int runInteractive(Workers& workers, const Options& opt) {
                     s.b.spawn(s.rng);
                     s.b.updateMax();
                     s.lastDir = d;
+                    gameLog.record(s.b.moves, d, s.b.score, s.b);
                     if (s.b.maxTile >= 2048) s.won2048 = true;
                     if (!s.b.canMove()) s.over = true;
                     refreshHint();
@@ -1309,7 +1500,10 @@ int runInteractive(Workers& workers, const Options& opt) {
                 dirty = true;
             }
         }
-        if (quit) break;
+        if (quit) {
+            finishGame();
+            break;
+        }
 
         if (s.started && s.autoPlay && !s.over &&
             std::chrono::duration_cast<std::chrono::milliseconds>(now - lastAi).count() >=
@@ -1319,22 +1513,28 @@ int runInteractive(Workers& workers, const Options& opt) {
                 s.over = true;
             } else {
                 int gained = 0;
-                s.b.applyMove(c.dir, gained);
-                s.b.spawn(s.rng);
-                s.b.updateMax();
-                s.lastDir = c.dir;
-                s.lastScore = c.score;
-                s.hintDir = c.dir;
-                if (s.b.maxTile >= 2048) s.won2048 = true;
-                if (!s.b.canMove()) s.over = true;
+                if (s.b.applyMove(c.dir, gained)) {
+                    s.b.spawn(s.rng);
+                    s.b.updateMax();
+                    s.lastDir = c.dir;
+                    s.lastScore = c.score;
+                    s.hintDir = c.dir;
+                    gameLog.record(s.b.moves, c.dir, s.b.score, s.b);
+                    if (s.b.maxTile >= 2048) s.won2048 = true;
+                    if (!s.b.canMove()) s.over = true;
+                } else {
+                    s.over = true;
+                }
             }
             lastAi = std::chrono::steady_clock::now();
             dirty = true;
         }
 
+        if (s.over) finishGame();
+
         if (dirty) {
             const TermInfo t = queryTerminal();
-            flushFrame(renderFrame(s, prefs, opt, t, first));
+            flushFrame(renderFrame(s, prefs, opt, t, first, gameLog.enabled()));
             first = false;
             dirty = false;
         }
@@ -1342,6 +1542,7 @@ int runInteractive(Workers& workers, const Options& opt) {
         sleepMs((s.autoPlay && !s.over) ? 1 : 6);
     }
 
+    finishGame();
     std::fputs("\x1b[?25h\x1b[0m\n", stdout);
     std::fflush(stdout);
     return 0;
@@ -1906,7 +2107,11 @@ GameResult playHeadless(Workers& workers, const Options& opt, std::uint64_t seed
         }
         s.dc = DepthCache{};
     }
-    workers.main->newGame();
+    GameLog gameLog;
+    gameLog.setEnabled(opt.logEnabled);
+    if (!gameLog.begin(index + 1) && gameLog.enabled())
+        std::fprintf(stderr, "warning: cannot create game log beside executable\n");
+    workers.newGame(opt.perCache != 0);
 
     const auto start = std::chrono::steady_clock::now();
     // G2048_DUMP keeps the last few boards of the game, so the position that
@@ -1923,9 +2128,10 @@ GameResult playHeadless(Workers& workers, const Options& opt, std::uint64_t seed
         const Choice c = chooseMove(workers, s.b, eng, s.dc);
         if (c.dir < 0) break;
         int gained = 0;
-        s.b.applyMove(c.dir, gained);
+        if (!s.b.applyMove(c.dir, gained)) break;
         s.b.spawn(s.rng);
         s.b.updateMax();
+        gameLog.record(s.b.moves, c.dir, s.b.score, s.b);
         s.lastDir = c.dir;
         s.lastScore = c.score;
         s.hintDir = c.dir;
@@ -1954,18 +2160,22 @@ GameResult playHeadless(Workers& workers, const Options& opt, std::uint64_t seed
         if (!s.b.canMove()) { s.over = true; break; }
 
         if (opt.show) {
-            flushFrame(renderFrame(s, prefs, opt, queryTerminal(), first));
+            flushFrame(renderFrame(s, prefs, opt, queryTerminal(), first,
+                                   gameLog.enabled()));
             first = false;
         }
         if (opt.delayMs > 0) sleepMs(opt.delayMs);
     }
+
+    gameLog.finish();
 
     const auto end = std::chrono::steady_clock::now();
     if (opt.show) {
         s.finished = true;
         s.over = !s.b.canMove();
         s.elapsed = std::chrono::duration<double>(end - start).count();
-        flushFrame(renderFrame(s, prefs, opt, queryTerminal(), false));
+        flushFrame(renderFrame(s, prefs, opt, queryTerminal(), false,
+                               gameLog.enabled()));
         std::fputs("\x1b[?25h\n", stdout);
     }
 
@@ -2003,6 +2213,8 @@ GameResult playHeadless(Workers& workers, const Options& opt, std::uint64_t seed
     r.moves = s.b.moves;
     r.seconds = std::chrono::duration<double>(end - start).count();
     r.reached = s.b.maxTile >= opt.target;
+
+    workers.newGame(opt.perCache != 0);
 
     if (opt.games > 1)
         std::printf(" game %d  best %-6d  score %-10lld  moves %-5d  %.1fs%s\n",
@@ -2096,13 +2308,13 @@ void printUsage() {
     std::printf(
         "liu 2048ai - console edition\n"
         "\n"
-        "Run it and use the keys: 1 restart(AI)  2 manual  3 中/EN  4 theme  5 speed\n"
+        "Run it and use the keys: 1 restart(AI)  2 manual  3 中/EN  4 theme  5 speed  6 log\n"
         "                         arrows/WASD move  SPACE toggle AI  R restart  Q quit\n"
         "\n"
 
 
-        "  --budget N      depth-probe budget (default 2^21 = depth ~5.2, 60% at\n"
-        "                  32768 over 40 games; 2^19 is 3x faster but only 48%)\n"
+        "  --budget N      depth-probe budget (default 2^21 = depth ~5.2, 60%% at\n"
+        "                  32768 over 40 games; 2^19 is 3x faster but only 48%%)\n"
         "  --delay MS      AI move interval, 0 = full speed (default 0)\n"
         "  --games N       run N games headless (batch mode)\n"
         "  --seed N        fixed random seed\n"
@@ -2112,17 +2324,21 @@ void printUsage() {
         "  --lang 0|1      0 Chinese, 1 English\n"
         "  --theme 0|1     0 warm, 1 blue\n"
         "  --no-color      disable colours\n"
+        "  --log           enable compact CSV logs (off by default)\n"
+        "  --no-log        disable CSV game logs\n"
         "  --quiet         no board, print the result only\n"
         "  --show          draw the board even when output is redirected\n"
         "  --threads N     search workers, 1-16 (default: every logical core)\n"
         "  --prune4 [N]    skip the 4-spawn branch at depth <= N (default 0 = never)\n"
         "                  non-zero makes play non-reproducible and is not recommended)\n"
-        "  --hash N        transposition table slots = 2^N (default 22 = 64 MB)\n"
+        "  --hash N        transposition table slots = 2^N (default 18 = 4 MB)\n"
         "  --probe N       depth probe may materialise at most 2^N boards\n"
         "  --maxdepth N    hard ceiling on search plies (0 = none)\n"
         "  --endboost P,F  add P plies once free cells <= F (default off)\n"
         "  --nodes N       node budget per move, iterative deepening (0 = off);\n"
         "                  this is what fixes the playing speed, e.g. 8.7M = 55 moves/s\n"
+        "  --moveceil N    hard node ceiling per move, 0 = off (opt-in); an aborted\n"
+        "                  depth is discarded and retried one ply lower\n"
         "  --ttshallow     only accept exact-depth transposition entries (A/B switch;\n"
         "                  the default accepts entries searched at least as deep)\n"
         "  --capboost N    add N to every free-cell depth cap (deeper endgame)\n"
@@ -2170,6 +2386,8 @@ bool parseArgs(int argc, char** argv, Options& opt) {
         else if (a == "--endless")  opt.endless = true;
         else if (a == "--manual")   opt.manual = true;
         else if (a == "--no-color") opt.color = false;
+        else if (a == "--log")      opt.logEnabled = true;
+        else if (a == "--no-log")   opt.logEnabled = false;
         else if (a == "--quiet")    opt.quiet = true;
         else if (a == "--show")     opt.show = true;
         else if (a == "--depth")    { std::uint64_t v; if (value(v)) opt.fixedDepth = (int)v; }
@@ -2188,6 +2406,7 @@ bool parseArgs(int argc, char** argv, Options& opt) {
         else if (a == "--proberefresh") { std::uint64_t v; if (value(v)) opt.probeEvery = (int)v; }
         else if (a == "--maxdepth") { std::uint64_t v; if (value(v)) opt.maxDepth = (int)v; }
         else if (a == "--nodes")    { std::uint64_t v; if (value(v)) opt.moveNodes = (std::size_t)v; }
+        else if (a == "--moveceil") { std::uint64_t v; if (value(v)) opt.moveCeil  = (std::size_t)v; }
         else if (a == "--ttdeep")   opt.ttDeep = 1;
         else if (a == "--ttshallow") opt.ttDeep = 0;
         else if (a == "--percache") opt.perCache = 1;
