@@ -20,7 +20,7 @@ Play it in the browser: **https://01arcticfox.github.io/Liu-2048-ai/** - append
 | Build | Path | Search | Speed |
 |---|---|---|---|
 | Desktop console / WebView2 app | `native/` | C++20, up to 16 threads | 46+ moves/s on 16 threads |
-| Browser | `web/` | C++20 compiled to wasm32 + Web Workers, per-cell tasks | ~170 ms median per move on 8 workers (adaptive 4/5) |
+| Browser | `web/` | C++20 compiled to wasm32 + Web Workers, per-cell tasks | ~51 ms median per move on 8 workers (adaptive depth 5) |
 
 The desktop app is the strong one. The browser build runs the identical
 algorithm, at a depth the device can afford; it picks its own depth per move so
@@ -89,6 +89,9 @@ measured 4.5 s for a single move.
 The short bursts of 10-30 ms moves in the old build were transposition-table hits,
 not extra throughput: it alternated them with second-long plies. Keeping the
 ladder at four and five plies preserves the responsive feel without the tail.
+With the C++ wasm core now shipped, the same capped policy settles on depth five
+at **51 ms median / 68 ms p90** over 80 real moves (8 workers) - the AssemblyScript
+numbers above are historical.
 
 The page turns the target time into a three-position strength button: **Balanced**
 (160 ms, the 26 November default), **Fast** (80 ms) and **Rush** (40 ms). Animation
